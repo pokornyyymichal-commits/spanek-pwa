@@ -6,12 +6,17 @@ const CFG = window.APP_CONFIG || {};
 const DEMO = new URLSearchParams(location.search).has("demo");
 const MODE = CFG.MODE === "full" ? "full" : "tep";
 const LS_TOKEN = "app_token";
+const LS_KIND = "auth_kind";        // "device" = schválené zařízení, "token" = APP_TOKEN
+const LS_DEVICE_KEY = "device_key"; // tajný klíč zařízení (generuje se v PWA)
+const LS_PENDING = "device_pending";
 const LS_CACHE = DEMO ? "data_cache_demo" : "data_cache";
 const LS_RANGE = "sleep_range";
 const TZ = "Europe/Prague";
 
 const state = {
   token: DEMO ? "demo" : localStorage.getItem(LS_TOKEN),
+  authKind: localStorage.getItem(LS_KIND) || "token",
+  pairing: null, // {status, code, error}
   data: readCache(),
   loading: false,
   error: null,
@@ -106,7 +111,7 @@ async function api(path, { method = "GET", body } = {}) {
   const res = await fetch(`${CFG.FUNCTIONS_URL.replace(/\/+$/, "")}/${path}`, {
     method,
     headers: {
-      "x-app-token": state.token || "",
+      ...(state.authKind === "device" ? { "x-device-token": state.token || "" } : { "x-app-token": state.token || "" }),
       ...(body ? { "Content-Type": "application/json" } : {}),
     },
     body: body ? JSON.stringify(body) : undefined,
@@ -138,7 +143,7 @@ async function load({ quiet = false } = {}) {
     syncPushSubscription().catch(() => {});
   } catch (e) {
     if (e.status === 401) {
-      logout("Token je neplatný. Zadej ho znovu.");
+      logout(state.authKind === "device" ? "Přístup tohoto zařízení byl zrušen. Požádej znovu." : "Token je neplatný. Zadej ho znovu.");
       return;
     }
     state.error = navigator.onLine === false ? "Jsi offline – zobrazuji uložená data." : e.message;
@@ -151,6 +156,11 @@ async function load({ quiet = false } = {}) {
 
 function logout(msg) {
   localStorage.removeItem(LS_TOKEN);
+  localStorage.removeItem(LS_KIND);
+  localStorage.removeItem(LS_PENDING);
+  if (state.authKind === "device") localStorage.removeItem(LS_DEVICE_KEY); // zrušený klíč už nepoužívej
+  state.authKind = "token";
+  state.pairing = null;
   localStorage.removeItem(LS_CACHE);
   state.token = null;
   state.data = null;
@@ -439,7 +449,7 @@ function installSteps() {
     <li><span>Otevři tuto stránku v <b>Safari</b>.</span></li>
     <li><span>Klepni na <b>Sdílet</b> ${SHARE_ICON} dole v liště.</span></li>
     <li><span>Vyber <b>Přidat na plochu</b> a potvrď <b>Přidat</b>.</span></li>
-    <li><span>Otevři aplikaci <b>Spánek</b> z plochy a přihlas se tam.</span></li>
+    <li><span>Otevři aplikaci <b>Spánek</b> z plochy a požádej tam o přístup.</span></li>
   </ol>`;
 }
 
@@ -450,22 +460,120 @@ function viewInstall(withSkip) {
       <p style="margin-top:0">Notifikace na iPhonu fungují jen v aplikaci přidané na plochu (iOS 16.4 a novější).</p>
       ${installSteps()}
     </div>
-    <p class="section-footer">Pozor: aplikace na ploše má vlastní úložiště, token proto zadej až v ní.</p>
+    <p class="section-footer">Pozor: aplikace na ploše má vlastní úložiště, o přístup proto požádej až v ní.</p>
     ${withSkip ? `<div style="margin-top:20px"><button class="btn secondary" id="skip-install">Pokračovat v prohlížeči</button></div>` : ""}`;
 }
 
-// ---------- Přihlášení ----------
+// ---------- Přihlášení: schválení zařízení z Android aplikace ----------
+function deviceKey() {
+  let k = localStorage.getItem(LS_DEVICE_KEY);
+  if (!k) {
+    const b = crypto.getRandomValues(new Uint8Array(32));
+    k = btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    localStorage.setItem(LS_DEVICE_KEY, k);
+  }
+  return k;
+}
+
+function defaultDeviceName() {
+  const ua = navigator.userAgent;
+  if (/iPhone/.test(ua)) return "iPhone";
+  if (/iPad/.test(ua)) return "iPad";
+  if (/Android/.test(ua)) return "Android";
+  if (/Mac/.test(ua)) return "Mac";
+  if (/Windows/.test(ua)) return "Windows";
+  return "Zařízení";
+}
+
+async function deviceAuth(body, withKey) {
+  const res = await fetch(`${CFG.FUNCTIONS_URL.replace(/\/+$/, "")}/device-auth`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...(withKey ? { "x-device-token": deviceKey() } : {}) },
+    body: JSON.stringify(body),
+    cache: "no-store",
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Chyba serveru (${res.status})`);
+  return data;
+}
+
+let pairTimer = null;
+function stopPairPolling() { clearTimeout(pairTimer); pairTimer = null; }
+
+async function pollPairing() {
+  stopPairPolling();
+  if (state.token || !localStorage.getItem(LS_PENDING)) return;
+  try {
+    const r = await deviceAuth({ action: "status" }, true);
+    if (r.status === "approved") {
+      localStorage.removeItem(LS_PENDING);
+      state.token = deviceKey();
+      state.authKind = "device";
+      localStorage.setItem(LS_TOKEN, state.token);
+      localStorage.setItem(LS_KIND, "device");
+      state.pairing = null;
+      location.hash = `#${DEFAULT_ROUTE}`;
+      toast("Zařízení schváleno ✓");
+      render();
+      load();
+      return;
+    }
+    if (r.status === "denied" || r.status === "revoked") {
+      localStorage.removeItem(LS_PENDING);
+      localStorage.removeItem(LS_DEVICE_KEY);
+      state.pairing = { status: "denied" };
+      render();
+      return;
+    }
+    if (r.status === "expired" || r.status === "unknown") {
+      localStorage.removeItem(LS_PENDING);
+      state.pairing = { status: "expired" };
+      render();
+      return;
+    }
+    if (!state.pairing || state.pairing.code !== r.code) { state.pairing = { status: "pending", code: r.code }; render(); }
+  } catch { /* offline – zkusíme znovu */ }
+  pairTimer = setTimeout(pollPairing, document.visibilityState === "visible" ? 3000 : 15000);
+}
+
 function viewLogin() {
+  const p = state.pairing;
+  const pending = localStorage.getItem(LS_PENDING) && p?.code;
+  let card;
+  if (pending) {
+    card = `<div class="card" style="text-align:center">
+        <h2>Čeká na schválení</h2>
+        <div class="hero" style="letter-spacing:3px;margin:8px 0">${esc(p.code)}</div>
+        <p class="muted" style="margin:0 0 14px;font-size:15px">Otevři v telefonu aplikaci <b>Spánek sync</b> → <b>Zařízení</b>
+          a schval žádost se stejným kódem. Tahle stránka se pak přihlásí sama.</p>
+        <div class="loading" style="padding:4px">Čekám…</div>
+        <button class="btn secondary" id="pair-cancel" style="margin-top:12px">Zrušit</button>
+      </div>
+      <p class="section-footer">Žádost platí 15 minut.</p>`;
+  } else {
+    const note = p?.status === "denied" ? `<div class="notice">Žádost byla zamítnuta.</div>`
+      : p?.status === "expired" ? `<div class="notice">Žádost vypršela – požádej znovu.</div>`
+      : p?.error ? `<div class="notice">${esc(p.error)}</div>` : "";
+    card = `${note}<div class="card">
+        <p style="margin-top:0">Toto zařízení zatím nemá přístup. Pošli žádost a schval ji v Android aplikaci <b>Spánek sync</b>.</p>
+        <form id="pair-form" autocomplete="off">
+          <input class="text" id="dev-name" maxlength="40" value="${esc(defaultDeviceName())}" placeholder="Název zařízení"
+            style="background:var(--card-2)" required>
+          <div style="height:12px"></div>
+          <button class="btn" type="submit">Požádat o přístup</button>
+        </form>
+      </div>`;
+  }
   return `${largeTitle("Přihlášení")}
-    <div class="card">
-      <p style="margin-top:0">Zadej přístupový token (<code>APP_TOKEN</code> ze Supabase secrets). Stačí jednou – uloží se do tohoto zařízení.</p>
-      <form id="login-form" autocomplete="off">
+    ${card}
+    <details class="table-view" style="margin-top:20px"><summary>Mám přístupový token</summary>
+      <form id="login-form" autocomplete="off" style="margin-top:10px">
         <input class="text" id="token" type="password" inputmode="text" autocapitalize="off" autocorrect="off"
-          spellcheck="false" placeholder="Token" style="background:var(--card-2)" required>
+          spellcheck="false" placeholder="APP_TOKEN" style="background:var(--card-2)" required>
         <div style="height:12px"></div>
-        <button class="btn" type="submit">Přihlásit</button>
+        <button class="btn secondary" type="submit">Přihlásit tokenem</button>
       </form>
-    </div>
+    </details>
     ${DEMO ? "" : `<p class="section-footer">Chceš si jen prohlédnout vzhled? <a href="?demo#${DEFAULT_ROUTE}">Otevřít ukázková data</a></p>`}`;
 }
 
@@ -475,6 +583,32 @@ function bindLogin() {
     sessionStorage.setItem("skip_install", "1");
     render();
   });
+
+  const pair = document.getElementById("pair-form");
+  pair?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const btn = pair.querySelector("button");
+    btn.disabled = true; btn.textContent = "Odesílám…";
+    try {
+      if (DEMO) throw new Error("V ukázkovém režimu nelze žádat o přístup.");
+      const r = await deviceAuth({ action: "request", token: deviceKey(), name: pair.querySelector("#dev-name").value.trim() });
+      localStorage.setItem(LS_PENDING, "1");
+      state.pairing = { status: r.status, code: r.code };
+      render();
+      pollPairing();
+    } catch (err) {
+      state.pairing = { error: err.message };
+      render();
+    }
+  });
+  document.getElementById("pair-cancel")?.addEventListener("click", () => {
+    stopPairPolling();
+    localStorage.removeItem(LS_PENDING);
+    state.pairing = null;
+    render();
+  });
+  if (localStorage.getItem(LS_PENDING) && !pairTimer) pollPairing();
+
   const form = document.getElementById("login-form");
   if (!form) return;
   form.addEventListener("submit", async (e) => {
@@ -484,17 +618,19 @@ function bindLogin() {
     if (!token) return;
     btn.disabled = true; btn.textContent = "Ověřuji…";
     state.token = token;
+    state.authKind = "token";
     try {
       state.data = await api("get-data");
       state.data.loaded_at = new Date().toISOString();
       localStorage.setItem(LS_TOKEN, token);
+      localStorage.setItem(LS_KIND, "token");
       localStorage.setItem(LS_CACHE, JSON.stringify(state.data));
       state.error = null;
       location.hash = `#${DEFAULT_ROUTE}`;
       render();
     } catch (err) {
       state.token = null;
-      btn.disabled = false; btn.textContent = "Přihlásit";
+      btn.disabled = false; btn.textContent = "Přihlásit tokenem";
       toast(err.status === 401 ? "Neplatný token." : err.message);
     }
   });
@@ -983,7 +1119,7 @@ async function viewSettings() {
     <div class="list">
       <div class="row"><button class="link danger" id="logout">Odhlásit z tohoto zařízení</button></div>
     </div>
-    <p class="section-footer">${DEMO ? "Ukázkový režim – data jsou smyšlená. " : ""}Režim: ${standalone ? "aplikace na ploše" : "prohlížeč"}.</p>`;
+    <p class="section-footer">${DEMO ? "Ukázkový režim – data jsou smyšlená. " : ""}Režim: ${standalone ? "aplikace na ploše" : "prohlížeč"}. Přístup: ${state.authKind === "device" ? "schválené zařízení" : "token"}.</p>`;
 
   const on = (id, fn) => document.getElementById(id)?.addEventListener("click", fn);
   // Notification.requestPermission musí být vyvoláno přímo kliknutím

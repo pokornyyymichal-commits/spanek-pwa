@@ -1,6 +1,6 @@
 // Service worker: offline cache aplikace + push notifikace.
 // Při každé změně souborů PWA zvyš VERSION, aby se cache obnovila.
-const VERSION = "v3";
+const VERSION = "v4";
 const CACHE = `spanek-${VERSION}`;
 const SHELL = [
   "./",
