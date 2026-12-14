@@ -3,18 +3,18 @@
 // ============================================================
 
 const CFG = window.APP_CONFIG || {};
-const DEMO = new URLSearchParams(location.search).has("demo");
+
 const MODE = CFG.MODE === "full" ? "full" : "tep";
 const LS_TOKEN = "app_token";
 const LS_KIND = "auth_kind";        // "device" = schválené zařízení, "token" = APP_TOKEN
 const LS_DEVICE_KEY = "device_key"; // tajný klíč zařízení (generuje se v PWA)
 const LS_PENDING = "device_pending";
-const LS_CACHE = DEMO ? "data_cache_demo" : "data_cache";
+const LS_CACHE = "data_cache";
 const LS_RANGE = "sleep_range";
 const TZ = "Europe/Prague";
 
 const state = {
-  token: DEMO ? "demo" : localStorage.getItem(LS_TOKEN),
+  token: localStorage.getItem(LS_TOKEN),
   authKind: localStorage.getItem(LS_KIND) || "token",
   pairing: null, // {status, code, error}
   data: readCache(),
@@ -104,14 +104,13 @@ function avgClock(isoList, pivot = 720) {
 //  API
 // ------------------------------------------------------------
 async function api(path, { method = "GET", body } = {}) {
-  if (DEMO) return demoApi(path, { method, body });
   if (!CFG.FUNCTIONS_URL || CFG.FUNCTIONS_URL.includes("TVUJ_PROJECT_REF")) {
     throw new Error("V souboru config.js chybí adresa Supabase (FUNCTIONS_URL).");
   }
   const res = await fetch(`${CFG.FUNCTIONS_URL.replace(/\/+$/, "")}/${path}`, {
     method,
     headers: {
-      ...(state.authKind === "device" ? { "x-device-token": state.token || "" } : { "x-app-token": state.token || "" }),
+      "x-device-token": state.authKind === "device" ? state.token || "" : "",
       ...(body ? { "Content-Type": "application/json" } : {}),
     },
     body: body ? JSON.stringify(body) : undefined,
@@ -143,7 +142,7 @@ async function load({ quiet = false } = {}) {
     syncPushSubscription().catch(() => {});
   } catch (e) {
     if (e.status === 401) {
-      logout(state.authKind === "device" ? "Přístup tohoto zařízení byl zrušen. Požádej znovu." : "Token je neplatný. Zadej ho znovu.");
+      logout("Přístup tohoto zařízení byl zrušen. Požádej znovu.");
       return;
     }
     state.error = navigator.onLine === false ? "Jsi offline – zobrazuji uložená data." : e.message;
@@ -203,7 +202,6 @@ async function enableNotifications() {
 
 async function subscribe() {
   const key = state.data?.push?.vapid_public_key;
-  if (DEMO) return;
   if (!key) throw new Error("server neposlal VAPID klíč (zkontroluj secrets)");
   const reg = await navigator.serviceWorker.ready;
   let sub = await reg.pushManager.getSubscription();
@@ -220,7 +218,7 @@ async function subscribe() {
 
 /** Při každém startu obnoví subscription na serveru (iOS ji občas vymění). */
 async function syncPushSubscription() {
-  if (DEMO || !pushSupported() || Notification.permission !== "granted") return;
+  if (!pushSupported() || Notification.permission !== "granted") return;
   const last = localStorage.getItem("push_synced");
   if (last && Date.now() - new Date(last).getTime() < 12 * 3600e3 && state.data?.push?.subscriptions > 0) return;
   await subscribe();
@@ -411,7 +409,7 @@ const ALL_ROUTES = {
   nastaveni: { title: "Nastavení", render: viewSettings },
 };
 const MODE_ROUTES = {
-  tep: ["tep", "nastaveni"],
+  tep: ["tep", "spanek", "nastaveni"],
   full: ["dnes", "spanek", "absence", "tep", "nastaveni"],
 };
 const ROUTES = Object.fromEntries((MODE_ROUTES[MODE] || MODE_ROUTES.full).map((k) => [k, ALL_ROUTES[k]]));
@@ -457,7 +455,7 @@ function viewInstall(withSkip) {
   $navSmall.textContent = "Instalace";
   return `${largeTitle("Přidej na plochu")}
     <div class="card">
-      <p style="margin-top:0">Notifikace na iPhonu fungují jen v aplikaci přidané na plochu (iOS 16.4 a novější).</p>
+      <p style="margin-top:0">Aplikace se používá z plochy iPhonu – přístup se schvaluje pro aplikaci na ploše.</p>
       ${installSteps()}
     </div>
     <p class="section-footer">Pozor: aplikace na ploše má vlastní úložiště, o přístup proto požádej až v ní.</p>
@@ -566,15 +564,7 @@ function viewLogin() {
   }
   return `${largeTitle("Přihlášení")}
     ${card}
-    <details class="table-view" style="margin-top:20px"><summary>Mám přístupový token</summary>
-      <form id="login-form" autocomplete="off" style="margin-top:10px">
-        <input class="text" id="token" type="password" inputmode="text" autocapitalize="off" autocorrect="off"
-          spellcheck="false" placeholder="APP_TOKEN" style="background:var(--card-2)" required>
-        <div style="height:12px"></div>
-        <button class="btn secondary" type="submit">Přihlásit tokenem</button>
-      </form>
-    </details>
-    ${DEMO ? "" : `<p class="section-footer">Chceš si jen prohlédnout vzhled? <a href="?demo#${DEFAULT_ROUTE}">Otevřít ukázková data</a></p>`}`;
+`;
 }
 
 function bindLogin() {
@@ -590,7 +580,6 @@ function bindLogin() {
     const btn = pair.querySelector("button");
     btn.disabled = true; btn.textContent = "Odesílám…";
     try {
-      if (DEMO) throw new Error("V ukázkovém režimu nelze žádat o přístup.");
       const r = await deviceAuth({ action: "request", token: deviceKey(), name: pair.querySelector("#dev-name").value.trim() });
       localStorage.setItem(LS_PENDING, "1");
       state.pairing = { status: r.status, code: r.code };
@@ -609,31 +598,6 @@ function bindLogin() {
   });
   if (localStorage.getItem(LS_PENDING) && !pairTimer) pollPairing();
 
-  const form = document.getElementById("login-form");
-  if (!form) return;
-  form.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const btn = form.querySelector("button");
-    const token = form.querySelector("#token").value.trim();
-    if (!token) return;
-    btn.disabled = true; btn.textContent = "Ověřuji…";
-    state.token = token;
-    state.authKind = "token";
-    try {
-      state.data = await api("get-data");
-      state.data.loaded_at = new Date().toISOString();
-      localStorage.setItem(LS_TOKEN, token);
-      localStorage.setItem(LS_KIND, "token");
-      localStorage.setItem(LS_CACHE, JSON.stringify(state.data));
-      state.error = null;
-      location.hash = `#${DEFAULT_ROUTE}`;
-      render();
-    } catch (err) {
-      state.token = null;
-      btn.disabled = false; btn.textContent = "Přihlásit tokenem";
-      toast(err.status === 401 ? "Neplatný token." : err.message);
-    }
-  });
 }
 
 // ---------- a) Dnes ----------
@@ -1070,36 +1034,15 @@ function viewHeart() {
 // ---------- Nastavení ----------
 async function viewSettings() {
   const d = state.data;
-  const st = await pushStatus();
   const s = d.settings || {};
   const standalone = isStandalone();
-  const needInstall = isIOS() && !standalone;
 
   const sw = (key, title, note, checked) => `
     <label class="row"><span class="title">${title}${note ? `<span class="note">${note}</span>` : ""}</span>
       <span class="switch"><input type="checkbox" data-setting="${key}" ${checked ? "checked" : ""}><span></span></span></label>`;
 
-  let notifRows;
-  if (needInstall) {
-    notifRows = `<div class="row"><span class="title">Stav</span><span class="value">Jen po přidání na plochu</span></div>`;
-  } else if (st.code === "unsupported") {
-    notifRows = `<div class="row"><span class="title">Stav</span><span class="value">Nepodporováno</span></div>`;
-  } else {
-    notifRows = `
-      <div class="row"><span class="title">Stav</span><span class="value">${st.code === "on" ? `<span class="badge good">✓ ${st.text}</span>` : esc(st.text)}</span></div>
-      ${st.code !== "on" && st.code !== "denied" ? `<div class="row"><button class="link" id="enable-push">Povolit notifikace</button></div>` : ""}
-      ${st.code === "on" ? `<div class="row"><button class="link" id="test-push">Poslat testovací notifikaci</button></div>
-        <div class="row"><button class="link danger" id="disable-push">Vypnout na tomto zařízení</button></div>` : ""}`;
-  }
-
   $main.innerHTML = `${largeTitle("Nastavení")}
     ${errorNotice()}
-    <div class="section-header">Notifikace</div>
-    <div class="list">${notifRows}</div>
-    ${needInstall ? `<div class="card" style="margin-top:12px">${installSteps()}</div>` : ""}
-    ${st.code === "denied" ? `<p class="section-footer">Notifikace jsou zakázané. Povol je v Nastavení iPhonu → Oznámení → Spánek.</p>` : ""}
-    <p class="section-footer">Zařízení přihlášená k notifikacím: ${d.push?.subscriptions ?? 0}</p>
-
     <div class="section-header">Data</div>
     <div class="list">
       <div class="row"><button class="link" data-action="refresh">Obnovit</button><span class="value">${d.loaded_at ? esc(fmtDateTime(d.loaded_at)) : ""}</span></div>
@@ -1113,19 +1056,19 @@ async function viewSettings() {
       ${sw("sleep_missing_alert", "Spánek nedorazil", "V 10:00, když chybí data o noci", s.sleep_missing_alert)}
       ${sw("absence_weekdays_only", "Absence jen po–pá", "O víkendu se v 15:55 nic nestahuje", s.absence_weekdays_only)}
       ${sw("absence_quiet_mode", "Shrnutí i bez novinek", "Když není škola nebo nic nového, pošle krátké shrnutí (jinak nic)", s.absence_quiet_mode === "summary")}
-    </div>` : `<p class="section-footer">Testovací režim: zobrazuje se jen tep. Data posílá aplikace Spánek sync z telefonu každých 30 minut.</p>`}
+    </div>` : `<p class="section-footer">Tep posílají hodinky každou minutu, spánek aplikace Spánek sync z telefonu ráno (5–11 h).</p>`}
 
     <div class="section-header">Přístup</div>
     <div class="list">
       <div class="row"><button class="link danger" id="logout">Odhlásit z tohoto zařízení</button></div>
     </div>
-    <p class="section-footer">${DEMO ? "Ukázkový režim – data jsou smyšlená. " : ""}Režim: ${standalone ? "aplikace na ploše" : "prohlížeč"}. Přístup: ${state.authKind === "device" ? "schválené zařízení" : "token"}.</p>`;
+    <p class="section-footer">Režim: ${standalone ? "aplikace na ploše" : "prohlížeč"}. Přístup: schválené zařízení. Odebrat ho jde i z aplikace Spánek sync.</p>`;
 
   const on = (id, fn) => document.getElementById(id)?.addEventListener("click", fn);
   // Notification.requestPermission musí být vyvoláno přímo kliknutím
   on("enable-push", () => enableNotifications());
   on("disable-push", () => disableNotifications());
-  on("logout", () => { if (confirm("Odhlásit a smazat token z tohoto zařízení?")) logout(); });
+  on("logout", () => { if (confirm("Odhlásit toto zařízení? Pro nový přístup bude potřeba schválení v telefonu.")) logout(); });
   on("test-push", async (e) => {
     e.target.disabled = true;
     try {
@@ -1158,100 +1101,6 @@ async function viewSettings() {
       toast(err.message);
     }
   }));
-}
-
-// ------------------------------------------------------------
-//  Ukázková data (?demo) – pro vyzkoušení vzhledu bez backendu
-// ------------------------------------------------------------
-function demoApi(path, { body }) {
-  const today = todayPrague();
-  if (path === "get-data") {
-    let seed = 7;
-    const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
-    const sleep = [];
-    for (let i = 40; i >= 0; i--) {
-      const date = addDays(today, -i);
-      if (rnd() < 0.08) continue;
-      const startMin = 22 * 60 + Math.round(rnd() * 120) - 20; // 21:40–23:40
-      const len = 360 + Math.round(rnd() * 140);
-      const awake = 10 + Math.round(rnd() * 35);
-      const deep = Math.round(len * (0.12 + rnd() * 0.08));
-      const rem = Math.round(len * (0.18 + rnd() * 0.07));
-      const start = new Date(`${addDays(date, -1)}T00:00:00+01:00`);
-      start.setMinutes(startMin);
-      const end = new Date(start.getTime() + (len + awake) * 60000);
-      sleep.push({ date, start_at: start.toISOString(), end_at: end.toISOString(), total_min: len,
-        deep_min: deep, rem_min: rem, light_min: len - deep - rem, awake_min: awake });
-    }
-    const days = [
-      { date: addDays(today, -19), hours: 6, excused: 6, unexcused: 0, unsolved: 0, late: 0, soon: 0, school: 0 },
-      { date: addDays(today, -18), hours: 6, excused: 6, unexcused: 0, unsolved: 0, late: 0, soon: 0, school: 0 },
-      { date: addDays(today, -9), hours: 2, excused: 1, unexcused: 1, unsolved: 0, late: 1, soon: 0, school: 0 },
-      { date: addDays(today, -6), hours: 0, excused: 0, unexcused: 0, unsolved: 0, late: 0, soon: 0, school: 3 },
-      { date: addDays(today, -2), hours: 3, excused: 0, unexcused: 0, unsolved: 3, late: 0, soon: 1, school: 0 },
-      { date: today, hours: 2, excused: 2, unexcused: 0, unsolved: 0, late: 0, soon: 0, school: 0 },
-    ];
-    // tep: vzorky každé 2 min, v noci nižší, mezera 3 h (hodinky na nabíječce)
-    const nowMs = Date.now();
-    const hrRaw = [];
-    for (let t = nowMs - 7 * 86400e3; t <= nowMs; t += 2 * 60000) {
-      const hour = Number(timeFmt.format(new Date(t)).split(":")[0]);
-      if (nowMs - t > 9 * 3600e3 && nowMs - t < 12 * 3600e3) continue;
-      const base = hour < 6 ? 56 : hour < 8 ? 64 : hour < 22 ? 76 : 62;
-      hrRaw.push({ t, bpm: Math.round(base + (rnd() - 0.5) * 18 + (rnd() < 0.006 ? 40 : 0)) });
-    }
-    const bins = new Map();
-    for (const s of hrRaw.filter((s) => s.t >= nowMs - 86400e3)) {
-      const k = Math.floor(s.t / 300000) * 300000;
-      const b = bins.get(k) || { time: new Date(k).toISOString(), sum: 0, n: 0, min: 999, max: 0 };
-      b.sum += s.bpm; b.n++; b.min = Math.min(b.min, s.bpm); b.max = Math.max(b.max, s.bpm);
-      bins.set(k, b);
-    }
-    const dayMap = new Map();
-    for (const s of hrRaw) {
-      const d = isoFmt.format(new Date(s.t));
-      const b = dayMap.get(d) || { date: d, sum: 0, n: 0, min: 999, max: 0 };
-      b.sum += s.bpm; b.n++; b.min = Math.min(b.min, s.bpm); b.max = Math.max(b.max, s.bpm);
-      dayMap.set(d, b);
-    }
-    const heart = {
-      latest: { time: new Date(hrRaw[hrRaw.length - 1].t).toISOString(), bpm: hrRaw[hrRaw.length - 1].bpm },
-      last_upload_at: new Date(nowMs - 4 * 60000).toISOString(),
-      recent: hrRaw.slice(-20).reverse().map((s) => ({ time: new Date(s.t).toISOString(), bpm: s.bpm })),
-      day: [...bins.values()].map((b) => ({ time: b.time, avg: Math.round((b.sum / b.n) * 10) / 10, min: b.min, max: b.max, n: b.n })),
-      days: [...dayMap.values()].map((b) => ({ date: b.date, avg: Math.round((b.sum / b.n) * 10) / 10, min: b.min, max: b.max, n: b.n })),
-    };
-    return Promise.resolve({
-      now: { date: today },
-      heart,
-      sleep,
-      absence: {
-        fetched_at: new Date().toISOString(), date: today, school_day: true, day_type: "WorkDay", threshold: 0.25,
-        today: days[days.length - 1],
-        totals: { hours: 34, excused: 30, unexcused: 1, unsolved: 3, late: 2, soon: 1, school: 3, distance: 0, days: 9 },
-        subjects: [
-          { name: "Matematika", lessons: 52, absent: 14, percent: 0.269, late: 1, soon: 0, school: 0, over_threshold: true },
-          { name: "Fyzika", lessons: 30, absent: 5, percent: 0.167, late: 0, soon: 0, school: 0, over_threshold: false },
-          { name: "Český jazyk a literatura", lessons: 48, absent: 7, percent: 0.146, late: 1, soon: 0, school: 0, over_threshold: false },
-          { name: "Anglický jazyk", lessons: 40, absent: 4, percent: 0.1, late: 0, soon: 1, school: 0, over_threshold: false },
-          { name: "Dějepis", lessons: 22, absent: 1, percent: 0.045, late: 0, soon: 0, school: 0, over_threshold: false },
-        ],
-        days,
-      },
-      settings: JSON.parse(localStorage.getItem("demo_settings") || "null") ||
-        { absence_weekdays_only: true, absence_quiet_mode: "summary", sleep_missing_alert: true, sleep_notify: true },
-      push: { vapid_public_key: null, subscriptions: 0 },
-    });
-  }
-  if (path === "admin" && body?.action === "save-settings") {
-    const cur = state.data.settings;
-    const next = { ...cur, ...body.settings };
-    localStorage.setItem("demo_settings", JSON.stringify(next));
-    return Promise.resolve({ settings: next });
-  }
-  if (path === "admin") return Promise.resolve({ sent: 1, failed: 0, removed: 0 });
-  if (path === "fetch-absence") return Promise.resolve({ ok: true, summary: state.data.absence });
-  return Promise.resolve({ ok: true });
 }
 
 // ------------------------------------------------------------
