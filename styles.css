@@ -1,0 +1,314 @@
+/* ============================================================
+   Vzhled ve stylu iOS (systémové barvy, grouped inset seznamy)
+   Světlý i tmavý režim podle nastavení iPhonu.
+   ============================================================ */
+
+:root {
+  color-scheme: light;
+  --bg: #f2f2f7;
+  --card: #ffffff;
+  --card-2: #f2f2f7;
+  --label: #000000;
+  --label-2: rgba(60, 60, 67, 0.6);
+  --label-3: rgba(60, 60, 67, 0.3);
+  --separator: rgba(60, 60, 67, 0.18);
+  --fill: rgba(120, 120, 128, 0.12);
+  --tint: #007aff;
+  --grid: rgba(60, 60, 67, 0.12);
+  --bar-blur: rgba(249, 249, 249, 0.82);
+
+  /* Fáze spánku – validovaná kategorická paleta (sousední dvojice CVD-safe) */
+  --st-deep:  #257de0;
+  --st-light: #00b894;
+  --st-rem:   #6a4ce2;
+  --st-awake: #f47230;
+
+  /* Jedna řada (sloupce) */
+  --series: #257de0;
+  /* Stavové barvy – vždy s textem/ikonou */
+  --good: #0aac23;
+  --warning: #fbb315;
+  --critical: #dc3c3d;
+
+  --radius: 12px;
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg: #000000;
+    --card: #1c1c1e;
+    --card-2: #2c2c2e;
+    --label: #ffffff;
+    --label-2: rgba(235, 235, 245, 0.6);
+    --label-3: rgba(235, 235, 245, 0.3);
+    --separator: rgba(84, 84, 88, 0.6);
+    --fill: rgba(118, 118, 128, 0.24);
+    --tint: #0a84ff;
+    --grid: rgba(235, 235, 245, 0.12);
+    --bar-blur: rgba(22, 22, 24, 0.8);
+
+    --st-deep:  #338ced;
+    --st-light: #00a888;
+    --st-rem:   #9887ef;
+    --st-awake: #e76624;
+    --series: #338ced;
+    --critical: #eb6263;
+  }
+}
+
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+[hidden] { display: none !important; }
+
+html, body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--label);
+  font-family: var(--font);
+  font-size: 17px;
+  line-height: 1.3;
+  -webkit-font-smoothing: antialiased;
+  -webkit-text-size-adjust: 100%;
+  overscroll-behavior-y: none;
+}
+
+button, input, select { font: inherit; color: inherit; }
+a { color: var(--tint); text-decoration: none; }
+
+/* ---------- Horní lišta (malý titulek po odscrollování) ---------- */
+.navbar {
+  position: fixed; inset: 0 0 auto 0; z-index: 20;
+  padding-top: var(--safe-top);
+  height: calc(44px + var(--safe-top));
+  display: flex; align-items: center; justify-content: center;
+  background: transparent;
+  transition: background 0.2s;
+  pointer-events: none;
+}
+.navbar.scrolled {
+  background: var(--bar-blur);
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
+  backdrop-filter: saturate(180%) blur(20px);
+  box-shadow: 0 0.5px 0 var(--separator);
+}
+.navbar-small { font-weight: 600; font-size: 17px; opacity: 0; transition: opacity 0.2s; }
+.navbar.scrolled .navbar-small { opacity: 1; }
+
+/* ---------- Obsah ---------- */
+.main {
+  padding: calc(44px + var(--safe-top)) 16px calc(90px + var(--safe-bottom));
+  max-width: 640px;
+  margin: 0 auto;
+  min-height: 100vh;
+}
+.large-title {
+  font-size: 34px; font-weight: 700; letter-spacing: 0.37px;
+  margin: 4px 4px 12px;
+  display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
+}
+.large-title small { font-size: 15px; font-weight: 400; color: var(--label-2); letter-spacing: 0; }
+
+.loading, .empty {
+  color: var(--label-2); text-align: center; padding: 48px 16px; font-size: 15px;
+}
+
+.section-header {
+  font-size: 13px; text-transform: uppercase; color: var(--label-2);
+  margin: 24px 16px 6px; letter-spacing: 0.2px;
+}
+.section-footer { font-size: 13px; color: var(--label-2); margin: 6px 16px 0; line-height: 1.4; }
+
+.card {
+  background: var(--card);
+  border-radius: var(--radius);
+  padding: 16px;
+  margin-bottom: 12px;
+}
+.card h2 {
+  font-size: 15px; font-weight: 600; margin: 0 0 8px; color: var(--label-2);
+  display: flex; align-items: center; gap: 6px;
+}
+
+.hero { font-size: 44px; font-weight: 700; letter-spacing: -0.5px; line-height: 1.05; font-variant-numeric: tabular-nums; }
+.hero .unit { font-size: 22px; font-weight: 600; color: var(--label-2); margin: 0 6px 0 2px; }
+.sub { color: var(--label-2); font-size: 15px; margin-top: 4px; }
+
+/* ---------- Grouped inset list ---------- */
+.list { background: var(--card); border-radius: var(--radius); overflow: hidden; }
+.row {
+  display: flex; align-items: center; gap: 12px;
+  min-height: 44px; padding: 10px 16px;
+  position: relative;
+}
+.row + .row::before {
+  content: ""; position: absolute; top: 0; left: 16px; right: 0;
+  border-top: 0.5px solid var(--separator);
+}
+.row .title { flex: 1; min-width: 0; }
+.row .title .note { display: block; font-size: 13px; color: var(--label-2); margin-top: 2px; }
+.row .value { color: var(--label-2); font-variant-numeric: tabular-nums; text-align: right; }
+.row button.link, .row a.link {
+  background: none; border: 0; padding: 0; color: var(--tint); text-align: left; cursor: pointer; flex: 1;
+}
+.row button.link.danger { color: var(--critical); }
+.row button.link:disabled { color: var(--label-3); }
+
+/* iOS přepínač */
+.switch { position: relative; width: 51px; height: 31px; flex: none; }
+.switch input { opacity: 0; width: 100%; height: 100%; margin: 0; position: absolute; z-index: 1; cursor: pointer; }
+.switch span {
+  position: absolute; inset: 0; border-radius: 31px; background: var(--fill);
+  transition: background 0.2s;
+}
+.switch span::after {
+  content: ""; position: absolute; top: 2px; left: 2px; width: 27px; height: 27px; border-radius: 50%;
+  background: #fff; box-shadow: 0 3px 8px rgba(0,0,0,.15), 0 1px 1px rgba(0,0,0,.16);
+  transition: transform 0.2s;
+}
+.switch input:checked + span { background: #34c759; }
+.switch input:checked + span::after { transform: translateX(20px); }
+
+/* Segmentový přepínač */
+.segmented {
+  display: flex; background: var(--fill); border-radius: 9px; padding: 2px; margin: 0 0 12px;
+}
+.segmented button {
+  flex: 1; border: 0; background: transparent; padding: 6px 0; border-radius: 7px;
+  font-size: 13px; font-weight: 500; cursor: pointer;
+}
+.segmented button[aria-pressed="true"] {
+  background: var(--card); box-shadow: 0 3px 8px rgba(0,0,0,.12), 0 3px 1px rgba(0,0,0,.04);
+  font-weight: 600;
+}
+@media (prefers-color-scheme: dark) {
+  .segmented button[aria-pressed="true"] { background: #636366; }
+}
+
+/* Tlačítka */
+.btn {
+  display: block; width: 100%; border: 0; border-radius: var(--radius);
+  background: var(--tint); color: #fff; font-weight: 600; padding: 14px 16px; cursor: pointer;
+}
+.btn.secondary { background: var(--fill); color: var(--tint); }
+.btn:disabled { opacity: 0.5; }
+
+input.text {
+  width: 100%; border: 0; background: var(--card); border-radius: var(--radius);
+  padding: 14px 16px; font-size: 17px; outline: none;
+}
+
+/* ---------- Fáze spánku ---------- */
+.stage-bar {
+  display: flex; gap: 2px; height: 14px; margin: 14px 0 10px; border-radius: 4px; overflow: hidden;
+}
+.stage-bar > div { min-width: 2px; }
+.stage-bar > div:first-child { border-radius: 4px 0 0 4px; }
+.stage-bar > div:last-child { border-radius: 0 4px 4px 0; }
+.legend { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 16px; font-size: 15px; }
+.legend .item { display: flex; align-items: center; gap: 8px; }
+.legend .item .v { margin-left: auto; color: var(--label-2); font-variant-numeric: tabular-nums; }
+.dot { width: 10px; height: 10px; border-radius: 3px; flex: none; }
+.deep { background: var(--st-deep); }
+.light { background: var(--st-light); }
+.rem { background: var(--st-rem); }
+.awake { background: var(--st-awake); }
+
+/* ---------- Statistiky ---------- */
+.stats { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px; }
+.stats.three { grid-template-columns: 1fr 1fr 1fr; }
+.stat { background: var(--card); border-radius: var(--radius); padding: 12px 14px; }
+.stat .k { font-size: 13px; color: var(--label-2); }
+.stat .v { font-size: 22px; font-weight: 600; margin-top: 2px; font-variant-numeric: tabular-nums; }
+.stat .v small { font-size: 13px; font-weight: 400; color: var(--label-2); }
+
+/* ---------- Grafy ---------- */
+.chart { width: 100%; display: block; overflow: visible; touch-action: pan-y; }
+.chart text { fill: var(--label-2); font-size: 11px; font-family: var(--font); }
+.chart .grid { stroke: var(--grid); stroke-width: 1; }
+.chart .avg { stroke: var(--label-2); stroke-width: 1; stroke-dasharray: 3 3; }
+.chart .avg-label { paint-order: stroke; stroke: var(--card); stroke-width: 4px; stroke-linejoin: round; font-weight: 600; }
+.chart .hit { fill: transparent; cursor: pointer; }
+.chart .hl { fill: var(--fill); }
+.chart .bar { fill: var(--series); }
+
+.tooltip {
+  position: fixed; z-index: 50; pointer-events: none;
+  background: var(--card-2); color: var(--label);
+  border-radius: 10px; padding: 8px 10px; font-size: 13px; line-height: 1.4;
+  box-shadow: 0 8px 24px rgba(0,0,0,.18);
+  max-width: 220px;
+}
+.tooltip b { font-weight: 600; }
+.tooltip .tr { display: flex; align-items: center; gap: 6px; }
+.tooltip .tr .v { margin-left: auto; padding-left: 10px; font-variant-numeric: tabular-nums; }
+
+/* Procenta po předmětech */
+.pbar { position: relative; height: 6px; background: var(--fill); border-radius: 3px; margin-top: 6px; }
+.pbar > i { position: absolute; inset: 0 auto 0 0; border-radius: 3px; background: var(--series); }
+.pbar > i.over { background: var(--critical); }
+.pbar > b { position: absolute; top: -3px; bottom: -3px; width: 2px; background: var(--label); border-radius: 1px; }
+.badge {
+  display: inline-flex; align-items: center; gap: 4px; font-size: 12px; font-weight: 600;
+  padding: 2px 7px; border-radius: 6px; vertical-align: middle;
+}
+.badge.critical { color: var(--critical); background: color-mix(in srgb, var(--critical) 14%, transparent); }
+.badge.good { color: var(--good); background: color-mix(in srgb, var(--good) 14%, transparent); }
+.badge.neutral { color: var(--label-2); background: var(--fill); }
+
+.notice {
+  background: var(--card); border-radius: var(--radius); padding: 14px 16px; margin-bottom: 12px;
+  font-size: 15px; display: flex; gap: 12px; align-items: flex-start;
+}
+.notice .ic { font-size: 22px; line-height: 1; }
+.notice p { margin: 0; }
+.notice p + p { margin-top: 6px; color: var(--label-2); }
+
+/* Návod na přidání na plochu */
+.steps { counter-reset: s; padding: 0; margin: 0; list-style: none; }
+.steps li { counter-increment: s; display: flex; gap: 12px; align-items: center; padding: 10px 0; }
+.steps li::before {
+  content: counter(s); flex: none; width: 26px; height: 26px; border-radius: 50%;
+  background: var(--tint); color: #fff; font-size: 14px; font-weight: 600;
+  display: grid; place-items: center;
+}
+.ios-share {
+  display: inline-block; width: 18px; height: 18px; vertical-align: -3px; color: var(--tint);
+}
+
+/* ---------- Spodní lišta ---------- */
+.tabbar {
+  position: fixed; inset: auto 0 0 0; z-index: 20;
+  display: flex; justify-content: space-around;
+  padding: 6px 0 calc(4px + var(--safe-bottom));
+  background: var(--bar-blur);
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
+  backdrop-filter: saturate(180%) blur(20px);
+  box-shadow: 0 -0.5px 0 var(--separator);
+}
+.tabbar a {
+  flex: 1; display: flex; flex-direction: column; align-items: center; gap: 2px;
+  color: #999999; font-size: 10px; font-weight: 500; padding: 2px 0;
+}
+.tabbar a.active { color: var(--tint); }
+.tabbar svg { width: 26px; height: 26px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.tabbar a[data-tab="spanek"] svg { fill: currentColor; stroke: none; }
+.tabbar a[data-tab="spanek"]:not(.active) svg { fill: none; stroke: currentColor; }
+
+.toast {
+  position: fixed; left: 50%; transform: translateX(-50%);
+  bottom: calc(96px + var(--safe-bottom)); z-index: 60;
+  background: var(--card-2); color: var(--label); padding: 10px 16px; border-radius: 20px;
+  font-size: 15px; box-shadow: 0 8px 24px rgba(0,0,0,.2); max-width: calc(100% - 32px); text-align: center;
+}
+
+.muted { color: var(--label-2); }
+.tnum { font-variant-numeric: tabular-nums; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+details.table-view { margin-top: 8px; font-size: 13px; }
+details.table-view summary { color: var(--tint); cursor: pointer; list-style: none; }
+details.table-view table { width: 100%; border-collapse: collapse; margin-top: 8px; font-variant-numeric: tabular-nums; }
+details.table-view th, details.table-view td { text-align: right; padding: 4px 2px; border-bottom: 0.5px solid var(--separator); }
+details.table-view th:first-child, details.table-view td:first-child { text-align: left; }

@@ -1,0 +1,1148 @@
+// ============================================================
+//  Spánek a absence – PWA (vanilla JS, bez build kroku)
+// ============================================================
+
+const CFG = window.APP_CONFIG || {};
+const DEMO = new URLSearchParams(location.search).has("demo");
+const MODE = CFG.MODE === "full" ? "full" : "tep";
+const LS_TOKEN = "app_token";
+const LS_CACHE = DEMO ? "data_cache_demo" : "data_cache";
+const LS_RANGE = "sleep_range";
+const TZ = "Europe/Prague";
+
+const state = {
+  token: DEMO ? "demo" : localStorage.getItem(LS_TOKEN),
+  data: readCache(),
+  loading: false,
+  error: null,
+  range: Number(localStorage.getItem(LS_RANGE)) === 30 ? 30 : 7,
+  skipInstall: sessionStorage.getItem("skip_install") === "1",
+};
+
+const $main = document.getElementById("main");
+const $tabbar = document.getElementById("tabbar");
+const $navbar = document.getElementById("navbar");
+const $navSmall = document.getElementById("navbar-small");
+const $tooltip = document.getElementById("tooltip");
+const $toast = document.getElementById("toast");
+
+// ------------------------------------------------------------
+//  Prostředí
+// ------------------------------------------------------------
+const isStandalone = () =>
+  window.navigator.standalone === true || window.matchMedia("(display-mode: standalone)").matches;
+const isIOS = () =>
+  /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+  (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+const pushSupported = () =>
+  "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+
+// ------------------------------------------------------------
+//  Formátování (česky)
+// ------------------------------------------------------------
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
+  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+function fmtDur(min) {
+  const m = Math.max(0, Math.round(min || 0));
+  const h = Math.floor(m / 60), r = m % 60;
+  if (!h) return `${r} min`;
+  return r ? `${h} h ${r} min` : `${h} h`;
+}
+function fmtShort(min) {
+  const m = Math.max(0, Math.round(min || 0));
+  const h = Math.floor(m / 60), r = m % 60;
+  if (!h) return `${r} min`;
+  return r ? `${h} h ${String(r).padStart(2, "0")}` : `${h} h`;
+}
+const fmtNum = (n) => String(Math.round((n || 0) * 10) / 10).replace(".", ",");
+const fmtHours = (n) => `${fmtNum(n)} h`;
+const fmtPct = (p) => `${String(Math.round((p || 0) * 1000) / 10).replace(".", ",")} %`;
+
+const timeFmt = new Intl.DateTimeFormat("cs-CZ", { timeZone: TZ, hour: "numeric", minute: "2-digit" });
+const isoFmt = new Intl.DateTimeFormat("en-CA", { timeZone: TZ, year: "numeric", month: "2-digit", day: "2-digit" });
+const fmtTime = (iso) => timeFmt.format(new Date(iso));
+const todayPrague = () => isoFmt.format(new Date());
+
+function addDays(date, n) {
+  const d = new Date(`${date}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+}
+function dateObj(date) { return new Date(`${date}T12:00:00Z`); }
+const wdShort = (date) => new Intl.DateTimeFormat("cs-CZ", { weekday: "short", timeZone: "UTC" }).format(dateObj(date));
+const dayMonth = (date) => { const d = dateObj(date); return `${d.getUTCDate()}. ${d.getUTCMonth() + 1}.`; };
+const fmtDateLong = (date) =>
+  new Intl.DateTimeFormat("cs-CZ", { weekday: "long", day: "numeric", month: "long", timeZone: "UTC" }).format(dateObj(date));
+const isWeekend = (date) => [0, 6].includes(dateObj(date).getUTCDay());
+function fmtDateTime(iso) {
+  const d = new Date(iso);
+  const date = isoFmt.format(d);
+  const prefix = date === todayPrague() ? "dnes" : date === addDays(todayPrague(), -1) ? "včera" : dayMonth(date);
+  return `${prefix} ${fmtTime(iso)}`;
+}
+
+// minuty od půlnoci v Praze; pro průměr času usnutí počítáme od poledne (přes půlnoc)
+function minutesOfDay(iso) {
+  const [h, m] = timeFmt.format(new Date(iso)).split(":").map(Number);
+  return h * 60 + m;
+}
+function avgClock(isoList, pivot = 720) {
+  if (!isoList.length) return null;
+  const vals = isoList.map((iso) => (minutesOfDay(iso) - pivot + 1440) % 1440);
+  const avg = Math.round(vals.reduce((a, b) => a + b, 0) / vals.length);
+  const m = (avg + pivot) % 1440;
+  return `${Math.floor(m / 60)}:${String(m % 60).padStart(2, "0")}`;
+}
+
+// ------------------------------------------------------------
+//  API
+// ------------------------------------------------------------
+async function api(path, { method = "GET", body } = {}) {
+  if (DEMO) return demoApi(path, { method, body });
+  if (!CFG.FUNCTIONS_URL || CFG.FUNCTIONS_URL.includes("TVUJ_PROJECT_REF")) {
+    throw new Error("V souboru config.js chybí adresa Supabase (FUNCTIONS_URL).");
+  }
+  const res = await fetch(`${CFG.FUNCTIONS_URL.replace(/\/+$/, "")}/${path}`, {
+    method,
+    headers: {
+      "x-app-token": state.token || "",
+      ...(body ? { "Content-Type": "application/json" } : {}),
+    },
+    body: body ? JSON.stringify(body) : undefined,
+    cache: "no-store",
+  });
+  let data = null;
+  try { data = await res.json(); } catch { /* prázdná odpověď */ }
+  if (!res.ok) {
+    const err = new Error(data?.error || `Chyba serveru (${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+
+function readCache() {
+  try { return JSON.parse(localStorage.getItem(LS_CACHE)); } catch { return null; }
+}
+
+async function load({ quiet = false } = {}) {
+  if (!state.token || state.loading) return;
+  state.loading = true;
+  if (!quiet) setRefreshing(true);
+  try {
+    state.data = await api("get-data");
+    state.data.loaded_at = new Date().toISOString();
+    state.error = null;
+    localStorage.setItem(LS_CACHE, JSON.stringify(state.data));
+    syncPushSubscription().catch(() => {});
+  } catch (e) {
+    if (e.status === 401) {
+      logout("Token je neplatný. Zadej ho znovu.");
+      return;
+    }
+    state.error = navigator.onLine === false ? "Jsi offline – zobrazuji uložená data." : e.message;
+  } finally {
+    state.loading = false;
+    setRefreshing(false);
+  }
+  render();
+}
+
+function logout(msg) {
+  localStorage.removeItem(LS_TOKEN);
+  localStorage.removeItem(LS_CACHE);
+  state.token = null;
+  state.data = null;
+  render();
+  if (msg) toast(msg);
+}
+
+// ------------------------------------------------------------
+//  Push notifikace
+// ------------------------------------------------------------
+function b64ToBytes(b64url) {
+  const pad = "=".repeat((4 - (b64url.length % 4)) % 4);
+  const bin = atob((b64url + pad).replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+}
+function sameKey(buf, b64url) {
+  if (!buf) return false;
+  const a = new Uint8Array(buf), b = b64ToBytes(b64url);
+  return a.length === b.length && a.every((v, i) => v === b[i]);
+}
+
+/** Zavolat PŘÍMO z click handleru – iOS jinak dialog nezobrazí. */
+async function enableNotifications() {
+  if (!pushSupported()) return toast("Tento prohlížeč notifikace nepodporuje.");
+  const perm = await Notification.requestPermission();
+  if (perm !== "granted") {
+    render();
+    return toast(perm === "denied"
+      ? "Notifikace jsou zakázané. Povol je v Nastavení iPhonu → Oznámení → Spánek."
+      : "Notifikace nebyly povoleny.");
+  }
+  try {
+    await subscribe();
+    toast("Notifikace jsou zapnuté ✔");
+  } catch (e) {
+    toast(`Přihlášení k notifikacím selhalo: ${e.message}`);
+  }
+  render();
+}
+
+async function subscribe() {
+  const key = state.data?.push?.vapid_public_key;
+  if (DEMO) return;
+  if (!key) throw new Error("server neposlal VAPID klíč (zkontroluj secrets)");
+  const reg = await navigator.serviceWorker.ready;
+  let sub = await reg.pushManager.getSubscription();
+  if (sub && !sameKey(sub.options?.applicationServerKey, key)) {
+    await sub.unsubscribe(); // VAPID klíč se změnil
+    sub = null;
+  }
+  if (!sub) {
+    sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(key) });
+  }
+  await api("subscribe-push", { method: "POST", body: sub.toJSON() });
+  localStorage.setItem("push_synced", new Date().toISOString());
+}
+
+/** Při každém startu obnoví subscription na serveru (iOS ji občas vymění). */
+async function syncPushSubscription() {
+  if (DEMO || !pushSupported() || Notification.permission !== "granted") return;
+  const last = localStorage.getItem("push_synced");
+  if (last && Date.now() - new Date(last).getTime() < 12 * 3600e3 && state.data?.push?.subscriptions > 0) return;
+  await subscribe();
+}
+
+async function disableNotifications() {
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    const sub = await reg.pushManager.getSubscription();
+    if (sub) {
+      await api("subscribe-push", { method: "DELETE", body: { endpoint: sub.endpoint } }).catch(() => {});
+      await sub.unsubscribe();
+    }
+    localStorage.removeItem("push_synced");
+    toast("Notifikace na tomto zařízení vypnuty.");
+  } catch (e) {
+    toast(e.message);
+  }
+  load({ quiet: true });
+}
+
+async function pushStatus() {
+  if (!pushSupported()) return { code: "unsupported", text: "Nepodporováno" };
+  if (Notification.permission === "denied") return { code: "denied", text: "Zakázáno" };
+  if (Notification.permission !== "granted") return { code: "off", text: "Vypnuto" };
+  try {
+    const reg = await navigator.serviceWorker.getRegistration();
+    const sub = await reg?.pushManager.getSubscription();
+    return sub ? { code: "on", text: "Zapnuto" } : { code: "nosub", text: "Povoleno, nepřihlášeno" };
+  } catch {
+    return { code: "nosub", text: "Povoleno, nepřihlášeno" };
+  }
+}
+
+// ------------------------------------------------------------
+//  UI pomocníci
+// ------------------------------------------------------------
+let toastTimer;
+function toast(msg, ms = 3500) {
+  $toast.textContent = msg;
+  $toast.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => ($toast.hidden = true), ms);
+}
+
+function setRefreshing(on) {
+  document.querySelectorAll("[data-action=refresh]").forEach((b) => {
+    b.disabled = on;
+    b.textContent = on ? "Načítám…" : "Obnovit";
+  });
+}
+
+function largeTitle(title, right = "") {
+  $navSmall.textContent = title;
+  return `<h1 class="large-title"><span>${esc(title)}</span>${right}</h1>`;
+}
+
+function errorNotice() {
+  if (!state.error) return "";
+  return `<div class="notice"><div class="ic">⚠️</div><div><p>${esc(state.error)}</p>
+    ${state.data?.loaded_at ? `<p>Data z ${esc(fmtDateTime(state.data.loaded_at))}</p>` : ""}</div></div>`;
+}
+
+const STAGES = [
+  { key: "deep_min", cls: "deep", name: "Hluboký" },
+  { key: "light_min", cls: "light", name: "Lehký" },
+  { key: "rem_min", cls: "rem", name: "REM" },
+  { key: "awake_min", cls: "awake", name: "Bdění" },
+];
+const hasStages = (n) => (n.deep_min || 0) + (n.light_min || 0) + (n.rem_min || 0) > 0;
+
+function stageBar(n) {
+  const total = STAGES.reduce((a, s) => a + (n[s.key] || 0), 0);
+  if (!total) return "";
+  const segs = STAGES.filter((s) => n[s.key] > 0)
+    .map((s) => `<div class="${s.cls}" style="flex:${n[s.key]}" title="${s.name} ${fmtShort(n[s.key])}"></div>`).join("");
+  const legend = STAGES.map((s) => `<div class="item"><span class="dot ${s.cls}"></span>${s.name}
+      <span class="v">${fmtShort(n[s.key] || 0)}</span></div>`).join("");
+  return `<div class="stage-bar" role="img" aria-label="Fáze spánku">${segs}</div><div class="legend">${legend}</div>`;
+}
+
+// ------------------------------------------------------------
+//  Graf: skládané sloupce (SVG) s tooltipem
+// ------------------------------------------------------------
+const charts = new Map();
+
+function roundedTop(x, yTop, w, h, r) {
+  r = Math.min(r, h, w / 2);
+  const yb = yTop + h;
+  return `M${x},${yb}V${yTop + r}Q${x},${yTop} ${x + r},${yTop}H${x + w - r}Q${x + w},${yTop} ${x + w},${yTop + r}V${yb}Z`;
+}
+
+/**
+ * items: [{ label, dim, segments: [{cls|fill, value}], total, tip }]
+ */
+function drawBarChart(el, { items, height = 190, yStep, yFmt, avg, avgLabel, labelEvery = 1, ariaLabel }) {
+  const W = Math.max(260, Math.floor(el.clientWidth));
+  const padL = 32, padR = 4, padT = 16, padB = 22;
+  const iw = W - padL - padR, ih = height - padT - padB;
+  const maxVal = Math.max(yStep, avg || 0, ...items.map((i) => i.total || 0));
+  const yMax = Math.ceil(maxVal / yStep) * yStep;
+  const y = (v) => padT + ih - (v / yMax) * ih;
+  const slot = iw / items.length;
+  const bw = Math.max(4, Math.min(26, slot * 0.62));
+
+  let s = `<svg class="chart" viewBox="0 0 ${W} ${height}" width="${W}" height="${height}" role="img" aria-label="${esc(ariaLabel)}">`;
+  for (let v = 0; v <= yMax; v += yStep) {
+    s += `<line class="grid" x1="${padL}" x2="${W - padR}" y1="${y(v)}" y2="${y(v)}"/>`;
+    s += `<text x="${padL - 6}" y="${y(v) + 4}" text-anchor="end">${yFmt(v)}</text>`;
+  }
+  s += `<rect class="hl" id="hl" x="0" y="${padT - 6}" width="${slot}" height="${ih + 6}" rx="6" visibility="hidden"/>`;
+
+  items.forEach((it, i) => {
+    const x = padL + slot * i + (slot - bw) / 2;
+    let base = 0;
+    const segs = it.segments.filter((sg) => sg.value > 0);
+    segs.forEach((sg, k) => {
+      const yTop = y(base + sg.value), yBot = y(base) - (k > 0 ? 2 : 0); // 2px mezera mezi segmenty
+      const h = Math.max(0, yBot - yTop);
+      base += sg.value;
+      if (h <= 0) return;
+      const style = sg.cls ? `fill:var(--st-${sg.cls})` : `fill:${sg.fill}`;
+      s += k === segs.length - 1
+        ? `<path d="${roundedTop(x, yTop, bw, h, 4)}" style="${style}"/>`
+        : `<rect x="${x}" y="${yTop}" width="${bw}" height="${h}" style="${style}"/>`;
+    });
+    // popisky zarovnané od konce, aby byl vždy vidět dnešek
+    if ((items.length - 1 - i) % labelEvery === 0) {
+      s += `<text x="${padL + slot * i + slot / 2}" y="${height - 6}" text-anchor="middle"${it.dim ? ' opacity="0.55"' : ""}>${esc(it.label)}</text>`;
+    }
+  });
+
+  if (avg) {
+    s += `<line class="avg" x1="${padL}" x2="${W - padR}" y1="${y(avg)}" y2="${y(avg)}"/>`;
+    s += `<text class="avg-label" x="${W - padR}" y="${y(avg) - 5}" text-anchor="end">${esc(avgLabel)}</text>`;
+  }
+  items.forEach((_, i) => {
+    s += `<rect class="hit" data-i="${i}" x="${padL + slot * i}" y="0" width="${slot}" height="${height}"/>`;
+  });
+  s += "</svg>";
+  el.innerHTML = s;
+
+  const svg = el.querySelector("svg");
+  const hl = svg.querySelector("#hl");
+  const show = (ev) => {
+    const t = ev.target.closest?.(".hit");
+    if (!t) return;
+    const i = Number(t.dataset.i);
+    hl.setAttribute("x", padL + slot * i);
+    hl.setAttribute("visibility", "visible");
+    $tooltip.innerHTML = items[i].tip;
+    $tooltip.hidden = false;
+    const r = t.getBoundingClientRect();
+    const tw = $tooltip.offsetWidth, th = $tooltip.offsetHeight;
+    let left = r.left + r.width / 2 - tw / 2;
+    left = Math.max(8, Math.min(window.innerWidth - tw - 8, left));
+    const top = Math.max(8, svg.getBoundingClientRect().top - th - 6);
+    $tooltip.style.left = `${left}px`;
+    $tooltip.style.top = `${top}px`;
+  };
+  const hide = () => { hl.setAttribute("visibility", "hidden"); $tooltip.hidden = true; };
+  svg.addEventListener("pointermove", show);
+  svg.addEventListener("pointerdown", show);
+  svg.addEventListener("pointerleave", (e) => { if (e.pointerType === "mouse") hide(); });
+  charts.set(el, hide);
+}
+
+document.addEventListener("pointerdown", (e) => {
+  if (!e.target.closest?.(".chart")) { $tooltip.hidden = true; charts.forEach((h) => h()); }
+}, { passive: true });
+window.addEventListener("scroll", () => {
+  $tooltip.hidden = true;
+  $navbar.classList.toggle("scrolled", window.scrollY > 30);
+}, { passive: true });
+
+function tipRow(cls, name, val) {
+  return `<div class="tr">${cls ? `<span class="dot ${cls}"></span>` : ""}${esc(name)}<span class="v">${esc(val)}</span></div>`;
+}
+
+// ------------------------------------------------------------
+//  Obrazovky
+// ------------------------------------------------------------
+const ALL_ROUTES = {
+  dnes: { title: "Dnes", render: viewToday },
+  spanek: { title: "Spánek", render: viewSleep },
+  absence: { title: "Absence", render: viewAbsence },
+  tep: { title: "Tep", render: viewHeart },
+  nastaveni: { title: "Nastavení", render: viewSettings },
+};
+const MODE_ROUTES = {
+  tep: ["tep", "nastaveni"],
+  full: ["dnes", "spanek", "absence", "tep", "nastaveni"],
+};
+const ROUTES = Object.fromEntries((MODE_ROUTES[MODE] || MODE_ROUTES.full).map((k) => [k, ALL_ROUTES[k]]));
+const DEFAULT_ROUTE = Object.keys(ROUTES)[0];
+const route = () => (ROUTES[location.hash.slice(1)] ? location.hash.slice(1) : DEFAULT_ROUTE);
+$tabbar.querySelectorAll("a").forEach((a) => { a.hidden = !ROUTES[a.dataset.tab]; });
+
+async function render() {
+  $tooltip.hidden = true;
+  charts.clear();
+
+  // Bez tokenu: na iPhonu nejdřív návod k přidání na plochu, pak přihlášení
+  if (!state.token) {
+    $tabbar.hidden = true;
+    $main.innerHTML = isIOS() && !isStandalone() && !state.skipInstall ? viewInstall(true) : viewLogin();
+    bindLogin();
+    return;
+  }
+
+  $tabbar.hidden = false;
+  const r = route();
+  $tabbar.querySelectorAll("a").forEach((a) => a.classList.toggle("active", a.dataset.tab === r));
+  if (!state.data) {
+    $main.innerHTML = largeTitle(ROUTES[r].title) + (state.error ? errorNotice() : `<div class="loading">Načítám…</div>`);
+    return;
+  }
+  await ROUTES[r].render();
+}
+
+// ---------- Návod: Přidat na plochu ----------
+const SHARE_ICON = `<svg class="ios-share" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-label="Sdílet"><path d="M12 3v12M8 7l4-4 4 4"/><path d="M6 11H5a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-8a1 1 0 0 0-1-1h-1"/></svg>`;
+
+function installSteps() {
+  return `<ol class="steps">
+    <li><span>Otevři tuto stránku v <b>Safari</b>.</span></li>
+    <li><span>Klepni na <b>Sdílet</b> ${SHARE_ICON} dole v liště.</span></li>
+    <li><span>Vyber <b>Přidat na plochu</b> a potvrď <b>Přidat</b>.</span></li>
+    <li><span>Otevři aplikaci <b>Spánek</b> z plochy a přihlas se tam.</span></li>
+  </ol>`;
+}
+
+function viewInstall(withSkip) {
+  $navSmall.textContent = "Instalace";
+  return `${largeTitle("Přidej na plochu")}
+    <div class="card">
+      <p style="margin-top:0">Notifikace na iPhonu fungují jen v aplikaci přidané na plochu (iOS 16.4 a novější).</p>
+      ${installSteps()}
+    </div>
+    <p class="section-footer">Pozor: aplikace na ploše má vlastní úložiště, token proto zadej až v ní.</p>
+    ${withSkip ? `<div style="margin-top:20px"><button class="btn secondary" id="skip-install">Pokračovat v prohlížeči</button></div>` : ""}`;
+}
+
+// ---------- Přihlášení ----------
+function viewLogin() {
+  return `${largeTitle("Přihlášení")}
+    <div class="card">
+      <p style="margin-top:0">Zadej přístupový token (<code>APP_TOKEN</code> ze Supabase secrets). Stačí jednou – uloží se do tohoto zařízení.</p>
+      <form id="login-form" autocomplete="off">
+        <input class="text" id="token" type="password" inputmode="text" autocapitalize="off" autocorrect="off"
+          spellcheck="false" placeholder="Token" style="background:var(--card-2)" required>
+        <div style="height:12px"></div>
+        <button class="btn" type="submit">Přihlásit</button>
+      </form>
+    </div>
+    ${DEMO ? "" : `<p class="section-footer">Chceš si jen prohlédnout vzhled? <a href="?demo#${DEFAULT_ROUTE}">Otevřít ukázková data</a></p>`}`;
+}
+
+function bindLogin() {
+  document.getElementById("skip-install")?.addEventListener("click", () => {
+    state.skipInstall = true;
+    sessionStorage.setItem("skip_install", "1");
+    render();
+  });
+  const form = document.getElementById("login-form");
+  if (!form) return;
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const btn = form.querySelector("button");
+    const token = form.querySelector("#token").value.trim();
+    if (!token) return;
+    btn.disabled = true; btn.textContent = "Ověřuji…";
+    state.token = token;
+    try {
+      state.data = await api("get-data");
+      state.data.loaded_at = new Date().toISOString();
+      localStorage.setItem(LS_TOKEN, token);
+      localStorage.setItem(LS_CACHE, JSON.stringify(state.data));
+      state.error = null;
+      location.hash = `#${DEFAULT_ROUTE}`;
+      render();
+    } catch (err) {
+      state.token = null;
+      btn.disabled = false; btn.textContent = "Přihlásit";
+      toast(err.status === 401 ? "Neplatný token." : err.message);
+    }
+  });
+}
+
+// ---------- a) Dnes ----------
+function viewToday() {
+  const d = state.data;
+  const today = todayPrague();
+  const nights = d.sleep || [];
+  const last = nights[nights.length - 1];
+  const a = d.absence;
+
+  let sleepCard;
+  if (!last) {
+    sleepCard = `<div class="card"><h2>Poslední noc</h2><div class="muted">Zatím žádná data o spánku. Odešli je z aplikace v telefonu.</div></div>`;
+  } else {
+    const isToday = last.date === today;
+    sleepCard = `
+      ${isToday ? "" : `<div class="notice"><div class="ic">🌙</div><div><p>Data o dnešní noci zatím nedorazila.</p>
+        <p>Zobrazuji noc na ${esc(wdShort(last.date))} ${esc(dayMonth(last.date))}</p></div></div>`}
+      <div class="card">
+        <h2>${isToday ? "Dnešní noc" : "Poslední noc"}</h2>
+        <div class="hero">${heroDur(last.total_min)}</div>
+        <div class="sub">Usnutí <b class="tnum">${fmtTime(last.start_at)}</b> · probuzení <b class="tnum">${fmtTime(last.end_at)}</b></div>
+        ${stageBar(last)}
+      </div>`;
+  }
+
+  let absCard;
+  if (!a) {
+    absCard = `<div class="card"><h2>Absence</h2><div class="muted">Zatím nestaženo. Absence se stahuje ve všední dny v 15:55.</div></div>`;
+  } else {
+    const fresh = a.date === today;
+    const t = a.today;
+    absCard = `<div class="card">
+        <h2>${fresh ? "Absence dnes" : `Absence (${esc(dayMonth(a.date))})`}</h2>
+        ${fresh || t.hours ? `<div class="hero">${fmtNum(t.hours)}<span class="unit">h</span></div>
+        <div class="sub">omluveno ${t.excused} · neomluveno ${t.unexcused}${t.unsolved ? ` · neřešeno ${t.unsolved}` : ""}${t.late ? ` · pozdě ${t.late}×` : ""}${t.soon ? ` · dříve ${t.soon}×` : ""}</div>`
+        : `<div class="muted">Dnešní absence se stáhne v 15:55${isWeekend(today) ? " (o víkendu ne)" : ""}.</div>`}
+        ${a.school_day === false && fresh ? `<div class="sub"><span class="badge neutral">Dnes není vyučování</span></div>` : ""}
+      </div>
+      <div class="list">
+        <a class="row" href="#absence"><span class="title">Celkem za pololetí</span><span class="value">${fmtHours(a.totals.hours)}</span></a>
+        <a class="row" href="#absence"><span class="title">Neomluveno</span><span class="value">${fmtHours(a.totals.unexcused)}</span></a>
+      </div>
+      <p class="section-footer">Staženo ${esc(fmtDateTime(a.fetched_at))}</p>`;
+  }
+
+  $main.innerHTML = `${largeTitle("Dnes", `<small>${esc(fmtDateLong(today))}</small>`)}
+    ${errorNotice()}
+    ${sleepCard}
+    <div class="section-header">Škola</div>
+    ${absCard}`;
+}
+
+function heroDur(min) {
+  const m = Math.round(min || 0), h = Math.floor(m / 60), r = m % 60;
+  return h ? `${h}<span class="unit">h</span>${r ? `${r}<span class="unit">min</span>` : ""}` : `${r}<span class="unit">min</span>`;
+}
+
+// ---------- b) Spánek ----------
+function viewSleep() {
+  const nights = state.data.sleep || [];
+  const today = todayPrague();
+  const range = state.range;
+  const byDate = new Map(nights.map((n) => [n.date, n]));
+  const days = Array.from({ length: range }, (_, i) => addDays(today, i - range + 1));
+  const inRange = days.map((d) => byDate.get(d)).filter(Boolean);
+
+  const avg = inRange.length ? inRange.reduce((a, n) => a + n.total_min, 0) / inRange.length : 0;
+  const avgOf = (k) => inRange.length ? inRange.reduce((a, n) => a + (n[k] || 0), 0) / inRange.length : 0;
+  const best = inRange.reduce((b, n) => (!b || n.total_min > b.total_min ? n : b), null);
+  const worst = inRange.reduce((b, n) => (!b || n.total_min < b.total_min ? n : b), null);
+  const withSt = inRange.filter(hasStages);
+
+  const seg = (v) => `<button data-range="${v}" aria-pressed="${range === v}">${v} dní</button>`;
+  const nightLabel = (n) => `${wdShort(n.date)} ${dayMonth(n.date)}`;
+
+  $main.innerHTML = `${largeTitle("Spánek")}
+    ${errorNotice()}
+    <div class="segmented" role="group" aria-label="Období">${seg(7)}${seg(30)}</div>
+    ${inRange.length ? `
+    <div class="card">
+      <h2>Průměrně za noc</h2>
+      <div class="hero">${heroDur(avg)}</div>
+      <div class="sub">${inRange.length} ${inRange.length === 1 ? "noc" : inRange.length < 5 ? "noci" : "nocí"} z ${range} dní</div>
+      <div id="sleep-chart" style="margin-top:12px"></div>
+      <div class="legend" style="margin-top:8px">${STAGES.map((s) => `<div class="item"><span class="dot ${s.cls}"></span>${s.name}<span class="v">Ø ${fmtShort(avgOf(s.key))}</span></div>`).join("")}</div>
+      <details class="table-view"><summary>Zobrazit tabulku</summary>
+        <table><thead><tr><th>Noc</th><th>Celkem</th><th>Hlub.</th><th>Leh.</th><th>REM</th><th>Bdění</th></tr></thead><tbody>
+        ${[...inRange].reverse().map((n) => `<tr><td>${esc(nightLabel(n))}</td><td>${fmtShort(n.total_min)}</td><td>${fmtShort(n.deep_min)}</td><td>${fmtShort(n.light_min)}</td><td>${fmtShort(n.rem_min)}</td><td>${fmtShort(n.awake_min)}</td></tr>`).join("")}
+        </tbody></table></details>
+    </div>
+    <div class="stats">
+      <div class="stat"><div class="k">Usínání Ø</div><div class="v">${avgClock(inRange.map((n) => n.start_at))}</div></div>
+      <div class="stat"><div class="k">Probouzení Ø</div><div class="v">${avgClock(inRange.map((n) => n.end_at), 0)}</div></div>
+      <div class="stat"><div class="k">Hluboký Ø</div><div class="v">${withSt.length ? fmtShort(withSt.reduce((a, n) => a + n.deep_min, 0) / withSt.length) : "–"}</div></div>
+      <div class="stat"><div class="k">REM Ø</div><div class="v">${withSt.length ? fmtShort(withSt.reduce((a, n) => a + n.rem_min, 0) / withSt.length) : "–"}</div></div>
+    </div>
+    <div class="list">
+      <div class="row"><span class="title">Nejlepší noc<span class="note">${esc(nightLabel(best))} · ${fmtTime(best.start_at)} → ${fmtTime(best.end_at)}</span></span><span class="value">${fmtDur(best.total_min)}</span></div>
+      <div class="row"><span class="title">Nejhorší noc<span class="note">${esc(nightLabel(worst))} · ${fmtTime(worst.start_at)} → ${fmtTime(worst.end_at)}</span></span><span class="value">${fmtDur(worst.total_min)}</span></div>
+    </div>
+    <div class="section-header">Noci</div>
+    <div class="list">
+      ${[...inRange].reverse().slice(0, range === 7 ? 7 : 30).map((n) => `
+        <div class="row"><span class="title">${esc(nightLabel(n))}<span class="note">${fmtTime(n.start_at)} → ${fmtTime(n.end_at)}${hasStages(n) ? ` · hluboký ${fmtShort(n.deep_min)} · REM ${fmtShort(n.rem_min)}` : ""}</span></span>
+        <span class="value">${fmtShort(n.total_min)}</span></div>`).join("")}
+    </div>` : `<div class="empty">Za posledních ${range} dní nejsou žádná data o spánku.</div>`}`;
+
+  $main.querySelectorAll("[data-range]").forEach((b) => b.addEventListener("click", () => {
+    state.range = Number(b.dataset.range);
+    localStorage.setItem(LS_RANGE, String(state.range));
+    render();
+  }));
+
+  const el = document.getElementById("sleep-chart");
+  if (el) {
+    drawBarChart(el, {
+      ariaLabel: `Délka spánku za posledních ${range} dní`,
+      yStep: 120,
+      yFmt: (v) => `${v / 60} h`,
+      avg,
+      avgLabel: `Ø ${fmtShort(avg)}`,
+      labelEvery: range === 7 ? 1 : 5,
+      items: days.map((date) => {
+        const n = byDate.get(date);
+        const label = range === 7 ? wdShort(date) : dayMonth(date);
+        if (!n) return { label, dim: true, total: 0, segments: [], tip: `<b>${esc(wdShort(date))} ${esc(dayMonth(date))}</b><br><span class="muted">Bez dat</span>` };
+        const segments = hasStages(n)
+          ? STAGES.map((s) => ({ cls: s.cls, value: n[s.key] || 0 }))
+          : [{ fill: "var(--series)", value: n.total_min }];
+        return {
+          label, dim: false,
+          total: segments.reduce((a, s) => a + s.value, 0),
+          segments,
+          tip: `<b>${esc(wdShort(date))} ${esc(dayMonth(date))} · ${esc(fmtDur(n.total_min))}</b><br>
+            <span class="muted">${fmtTime(n.start_at)} → ${fmtTime(n.end_at)}</span>
+            ${hasStages(n) ? STAGES.map((s) => tipRow(s.cls, s.name, fmtShort(n[s.key]))).join("") : ""}`,
+        };
+      }),
+    });
+  }
+}
+
+// ---------- c) Absence ----------
+function viewAbsence() {
+  const a = state.data.absence;
+  if (!a) {
+    $main.innerHTML = `${largeTitle("Absence")}${errorNotice()}
+      <div class="empty">Absence zatím nebyla stažena.<br>Stáhni ji v Nastavení → „Stáhnout absenci teď“.</div>`;
+    return;
+  }
+  const T = a.totals;
+  const today = todayPrague();
+  const byDate = new Map((a.days || []).map((d) => [d.date, d]));
+  const days14 = Array.from({ length: 14 }, (_, i) => addDays(today, i - 13));
+  const recent = days14.map((d) => byDate.get(d)).filter((d) => d && (d.hours || d.late || d.soon || d.school));
+  const max14 = Math.max(0, ...days14.map((d) => byDate.get(d)?.hours || 0));
+  const subjects = a.subjects || [];
+
+  $main.innerHTML = `${largeTitle("Absence")}
+    ${errorNotice()}
+    <div class="card">
+      <h2>Za pololetí</h2>
+      <div class="hero">${fmtNum(T.hours)}<span class="unit">h</span></div>
+      <div class="sub">omluveno ${fmtHours(T.excused)} · neomluveno ${fmtHours(T.unexcused)}${T.unsolved ? ` · neřešeno ${fmtHours(T.unsolved)}` : ""}</div>
+    </div>
+    <div class="stats">
+      <div class="stat"><div class="k">Dny s absencí</div><div class="v">${T.days}</div></div>
+      <div class="stat"><div class="k">Pozdní příchody</div><div class="v">${T.late}<small>×</small></div></div>
+      <div class="stat"><div class="k">Dřívější odchody</div><div class="v">${T.soon}<small>×</small></div></div>
+      <div class="stat"><div class="k">Školní akce</div><div class="v">${fmtNum(T.school)}<small> h</small></div></div>
+    </div>
+
+    <div class="section-header">Posledních 14 dní</div>
+    <div class="card">
+      <div id="abs-chart"></div>
+      ${recent.length ? "" : `<div class="muted" style="font-size:15px;margin-top:6px">Za posledních 14 dní žádná absence 🎉</div>`}
+    </div>
+    ${recent.length ? `<div class="list">${[...recent].reverse().map((d) => `
+      <div class="row"><span class="title">${esc(wdShort(d.date))} ${esc(dayMonth(d.date))}
+        <span class="note">${[d.excused ? `omluveno ${d.excused}` : "", d.unexcused ? `neomluveno ${d.unexcused}` : "", d.unsolved ? `neřešeno ${d.unsolved}` : "", d.late ? `pozdě ${d.late}×` : "", d.soon ? `dříve ${d.soon}×` : "", d.school ? `školní akce ${d.school}` : ""].filter(Boolean).join(" · ")}</span></span>
+        <span class="value">${fmtHours(d.hours)}</span></div>`).join("")}</div>` : ""}
+
+    <div class="section-header">Po předmětech</div>
+    ${subjects.length ? `<div class="list">${subjects.map((s) => `
+      <div class="row"><span class="title">${esc(s.name)} ${s.over_threshold ? `<span class="badge critical">⚠︎ nad limitem</span>` : ""}
+        <span class="note">${fmtNum(s.absent)} z ${s.lessons} h${s.late ? ` · pozdě ${s.late}×` : ""}</span>
+        <div class="pbar" aria-hidden="true"><i class="${s.over_threshold ? "over" : ""}" style="width:${Math.min(100, s.percent * 100)}%"></i><b style="left:${Math.min(100, a.threshold * 100)}%"></b></div>
+        </span><span class="value">${fmtPct(s.percent)}</span></div>`).join("")}</div>
+      <p class="section-footer">Svislá čárka = limit školy ${fmtPct(a.threshold)}.</p>`
+      : `<div class="card muted" style="font-size:15px">Škola nezveřejňuje procenta absence po předmětech.</div>`}
+    <p class="section-footer">Staženo ${esc(fmtDateTime(a.fetched_at))}</p>`;
+
+  drawBarChart(document.getElementById("abs-chart"), {
+    ariaLabel: "Zameškané hodiny za posledních 14 dní",
+    height: 150,
+    yStep: max14 <= 4 ? 1 : 2,
+    yFmt: (v) => `${v} h`,
+    labelEvery: 1,
+    items: days14.map((date) => {
+      const d = byDate.get(date);
+      return {
+        label: String(dateObj(date).getUTCDate()),
+        dim: isWeekend(date),
+        total: d?.hours || 0,
+        segments: [{ fill: "var(--series)", value: d?.hours || 0 }],
+        tip: `<b>${esc(wdShort(date))} ${esc(dayMonth(date))}</b><br>` + (d
+          ? tipRow("", "Zameškáno", fmtHours(d.hours)) + tipRow("", "Neomluveno", String(d.unexcused)) +
+            (d.late ? tipRow("", "Pozdě", `${d.late}×`) : "")
+          : `<span class="muted">Bez absence${isWeekend(date) ? " (víkend)" : ""}</span>`),
+      };
+    }),
+  });
+}
+
+// ---------- d) Tep ----------
+function agoText(iso) {
+  const m = Math.round((Date.now() - new Date(iso).getTime()) / 60000);
+  if (m < 1) return "právě teď";
+  if (m < 60) return `před ${m} min`;
+  if (m < 1440) return `před ${Math.floor(m / 60)} h ${m % 60} min`;
+  const d = Math.floor(m / 1440);
+  return `před ${d} ${d === 1 ? "dnem" : "dny"}`;
+}
+
+function placeTip(html, clientX, svg) {
+  $tooltip.innerHTML = html;
+  $tooltip.hidden = false;
+  const tw = $tooltip.offsetWidth, th = $tooltip.offsetHeight;
+  const left = Math.max(8, Math.min(window.innerWidth - tw - 8, clientX - tw / 2));
+  $tooltip.style.left = `${left}px`;
+  $tooltip.style.top = `${Math.max(8, svg.getBoundingClientRect().top - th - 6)}px`;
+}
+
+const GAP_MS = 30 * 60000;
+
+/** Čárový graf: průměr (čára) + rozsah min–max (světlé pásmo), přerušení při mezeře > 30 min. */
+function drawLineChart(el, { points, start, end, height = 200, ariaLabel }) {
+  const W = Math.max(260, Math.floor(el.clientWidth));
+  const padL = 32, padR = 6, padT = 12, padB = 22;
+  const iw = W - padL - padR, ih = height - padT - padB;
+  const lo = Math.max(30, Math.floor((Math.min(...points.map((p) => p.min)) - 5) / 10) * 10);
+  const hi = Math.ceil((Math.max(...points.map((p) => p.max)) + 5) / 10) * 10;
+  const step = hi - lo > 80 ? 40 : 20;
+  const x = (t) => padL + ((t - start) / (end - start)) * iw;
+  const y = (v) => padT + ih - ((v - lo) / (hi - lo)) * ih;
+
+  // souvislé úseky
+  const segs = [];
+  points.forEach((p, i) => {
+    if (i === 0 || p.t - points[i - 1].t > GAP_MS) segs.push([]);
+    segs[segs.length - 1].push(p);
+  });
+
+  let s = `<svg class="chart" viewBox="0 0 ${W} ${height}" width="${W}" height="${height}" role="img" aria-label="${esc(ariaLabel)}">`;
+  for (let v = Math.ceil(lo / step) * step; v <= hi; v += step) {
+    s += `<line class="grid" x1="${padL}" x2="${W - padR}" y1="${y(v)}" y2="${y(v)}"/>`;
+    s += `<text x="${padL - 6}" y="${y(v) + 4}" text-anchor="end">${v}</text>`;
+  }
+  for (let h = 0; h <= 24; h += 6) {
+    const t = start + h * 3600e3;
+    const anchor = h === 0 ? "start" : h === 24 ? "end" : "middle";
+    s += `<text x="${x(t)}" y="${height - 6}" text-anchor="${anchor}">${h === 24 ? "teď" : fmtTime(new Date(t).toISOString())}</text>`;
+  }
+  for (const seg of segs) {
+    if (seg.length > 1) {
+      const top = seg.map((p) => `${x(p.t)},${y(p.max)}`).join(" L");
+      const bot = [...seg].reverse().map((p) => `${x(p.t)},${y(p.min)}`).join(" L");
+      s += `<path d="M${top} L${bot} Z" style="fill:var(--series);opacity:.16"/>`;
+      s += `<path d="M${seg.map((p) => `${x(p.t)},${y(p.avg)}`).join(" L")}" fill="none" style="stroke:var(--series)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
+    } else {
+      const p = seg[0];
+      if (p.max > p.min) s += `<line x1="${x(p.t)}" x2="${x(p.t)}" y1="${y(p.max)}" y2="${y(p.min)}" style="stroke:var(--series);opacity:.35" stroke-width="6" stroke-linecap="round"/>`;
+      s += `<circle cx="${x(p.t)}" cy="${y(p.avg)}" r="4" style="fill:var(--series)"/>`;
+    }
+  }
+  s += `<line id="cross" class="avg" x1="0" x2="0" y1="${padT}" y2="${padT + ih}" visibility="hidden"/>`;
+  s += `<circle id="crossdot" r="5" style="fill:var(--series);stroke:var(--card)" stroke-width="2" visibility="hidden"/>`;
+  s += `<rect class="hit" x="${padL}" y="0" width="${iw}" height="${height}"/></svg>`;
+  el.innerHTML = s;
+
+  const svg = el.querySelector("svg");
+  const cross = svg.querySelector("#cross"), dot = svg.querySelector("#crossdot");
+  const show = (ev) => {
+    const r = svg.getBoundingClientRect();
+    const t = start + ((ev.clientX - r.left - padL) / iw) * (end - start);
+    let best = points[0];
+    for (const p of points) if (Math.abs(p.t - t) < Math.abs(best.t - t)) best = p;
+    const px = x(best.t);
+    cross.setAttribute("x1", px); cross.setAttribute("x2", px); cross.setAttribute("visibility", "visible");
+    dot.setAttribute("cx", px); dot.setAttribute("cy", y(best.avg)); dot.setAttribute("visibility", "visible");
+    const iso = new Date(best.t).toISOString();
+    placeTip(`<b>${fmtTime(iso)} · ${Math.round(best.avg)} tepů/min</b>` +
+      (best.max > best.min ? `<br><span class="muted">rozsah ${best.min}–${best.max}</span>` : ""), r.left + px, svg);
+  };
+  const hide = () => { cross.setAttribute("visibility", "hidden"); dot.setAttribute("visibility", "hidden"); $tooltip.hidden = true; };
+  svg.addEventListener("pointermove", show);
+  svg.addEventListener("pointerdown", show);
+  svg.addEventListener("pointerleave", (e) => { if (e.pointerType === "mouse") hide(); });
+  charts.set(el, hide);
+}
+
+/** Denní rozsah: svislý pruh min–max + tečka průměru. */
+function drawRangeChart(el, { items, height = 170, ariaLabel }) {
+  const W = Math.max(260, Math.floor(el.clientWidth));
+  const padL = 32, padR = 4, padT = 12, padB = 22;
+  const iw = W - padL - padR, ih = height - padT - padB;
+  const withData = items.filter((i) => i.n);
+  const lo = Math.max(30, Math.floor((Math.min(...withData.map((i) => i.min)) - 5) / 10) * 10);
+  const hi = Math.ceil((Math.max(...withData.map((i) => i.max)) + 5) / 10) * 10;
+  const step = hi - lo > 80 ? 40 : 20;
+  const y = (v) => padT + ih - ((v - lo) / (hi - lo)) * ih;
+  const slot = iw / items.length;
+
+  let s = `<svg class="chart" viewBox="0 0 ${W} ${height}" width="${W}" height="${height}" role="img" aria-label="${esc(ariaLabel)}">`;
+  for (let v = Math.ceil(lo / step) * step; v <= hi; v += step) {
+    s += `<line class="grid" x1="${padL}" x2="${W - padR}" y1="${y(v)}" y2="${y(v)}"/>`;
+    s += `<text x="${padL - 6}" y="${y(v) + 4}" text-anchor="end">${v}</text>`;
+  }
+  s += `<rect class="hl" id="hl" x="0" y="${padT - 6}" width="${slot}" height="${ih + 6}" rx="6" visibility="hidden"/>`;
+  items.forEach((it, i) => {
+    const cx = padL + slot * i + slot / 2;
+    if (it.n) {
+      const top = y(it.max), bot = y(it.min);
+      s += `<rect x="${cx - 5}" y="${top}" width="10" height="${Math.max(4, bot - top)}" rx="5" style="fill:var(--series);opacity:.35"/>`;
+      s += `<circle cx="${cx}" cy="${y(it.avg)}" r="5" style="fill:var(--series);stroke:var(--card)" stroke-width="2"/>`;
+    }
+    s += `<text x="${cx}" y="${height - 6}" text-anchor="middle"${it.dim ? ' opacity="0.55"' : ""}>${esc(it.label)}</text>`;
+  });
+  items.forEach((_, i) => { s += `<rect class="hit" data-i="${i}" x="${padL + slot * i}" y="0" width="${slot}" height="${height}"/>`; });
+  s += "</svg>";
+  el.innerHTML = s;
+
+  const svg = el.querySelector("svg"), hl = svg.querySelector("#hl");
+  const show = (ev) => {
+    const t = ev.target.closest?.(".hit");
+    if (!t) return;
+    const i = Number(t.dataset.i);
+    hl.setAttribute("x", padL + slot * i); hl.setAttribute("visibility", "visible");
+    const r = t.getBoundingClientRect();
+    placeTip(items[i].tip, r.left + r.width / 2, svg);
+  };
+  const hide = () => { hl.setAttribute("visibility", "hidden"); $tooltip.hidden = true; };
+  svg.addEventListener("pointermove", show);
+  svg.addEventListener("pointerdown", show);
+  svg.addEventListener("pointerleave", (e) => { if (e.pointerType === "mouse") hide(); });
+  charts.set(el, hide);
+}
+
+function viewHeart() {
+  const h = state.data.heart || {};
+  const today = todayPrague();
+  const latest = h.latest;
+  const T = (h.days || []).find((d) => d.date === today);
+  const day = (h.day || []).map((p) => ({ t: new Date(p.time).getTime() + 150000, avg: p.avg, min: p.min, max: p.max, n: p.n }));
+  const day24 = day.length ? {
+    min: Math.min(...day.map((p) => p.min)), max: Math.max(...day.map((p) => p.max)),
+    avg: Math.round(day.reduce((a, p) => a + p.avg * p.n, 0) / day.reduce((a, p) => a + p.n, 0)),
+    n: day.reduce((a, p) => a + p.n, 0),
+  } : null;
+  const stale = latest && Date.now() - new Date(latest.time).getTime() > 3 * 3600e3;
+  const stat = (k, v) => `<div class="stat"><div class="k">${k}</div><div class="v">${v ?? "–"}</div></div>`;
+
+  if (!latest) {
+    $main.innerHTML = `${largeTitle("Tep")}${errorNotice()}
+      <div class="card"><h2>Zatím žádná data</h2>
+        <p class="muted" style="margin:0;font-size:15px">Otevři na telefonu aplikaci <b>Spánek sync</b>. Při otevření odešle tep
+        z posledních 7 dní a potom každých 30 minut nové hodnoty.</p></div>`;
+    return;
+  }
+
+  const byDate = new Map((h.days || []).map((d) => [d.date, d]));
+  const week = Array.from({ length: 7 }, (_, i) => addDays(today, i - 6));
+
+  $main.innerHTML = `${largeTitle("Tep", `<small>${esc(fmtDateLong(today))}</small>`)}
+    ${errorNotice()}
+    <div class="card">
+      <h2>Poslední měření</h2>
+      <div class="hero">${latest.bpm}<span class="unit">tepů/min</span></div>
+      <div class="sub">${esc(agoText(latest.time))} · ${fmtTime(latest.time)}
+        ${stale ? ` · <span class="badge neutral">starší data</span>` : ""}</div>
+    </div>
+    <div class="stats three">
+      ${stat("Dnes min", T?.min)}${stat("Dnes Ø", T ? Math.round(T.avg) : null)}${stat("Dnes max", T?.max)}
+    </div>
+
+    <div class="section-header">Posledních 24 hodin</div>
+    <div class="card">
+      ${day24 ? `<div class="sub" style="margin:0 0 8px">min ${day24.min} · Ø ${day24.avg} · max ${day24.max} · ${day24.n} měření</div>
+      <div id="hr-day"></div>
+      <div class="legend" style="margin-top:8px;grid-template-columns:1fr">
+        <div class="item"><span class="dot" style="background:var(--series)"></span>Průměr za 5 minut</div>
+        <div class="item"><span class="dot" style="background:var(--series);opacity:.3"></span>Rozsah min–max</div>
+      </div>` : `<div class="muted" style="font-size:15px">Za posledních 24 hodin žádná měření.</div>`}
+    </div>
+
+    <div class="section-header">Posledních 7 dní</div>
+    <div class="card">
+      <div id="hr-week"></div>
+      <details class="table-view"><summary>Zobrazit tabulku</summary>
+        <table><thead><tr><th>Den</th><th>Min</th><th>Ø</th><th>Max</th><th>Měření</th></tr></thead><tbody>
+        ${[...week].reverse().map((d) => { const x = byDate.get(d); return `<tr><td>${esc(wdShort(d))} ${esc(dayMonth(d))}</td><td>${x?.min ?? "–"}</td><td>${x ? Math.round(x.avg) : "–"}</td><td>${x?.max ?? "–"}</td><td>${x?.n ?? 0}</td></tr>`; }).join("")}
+        </tbody></table></details>
+    </div>
+
+    <div class="section-header">Poslední hodnoty</div>
+    <div class="list">
+      ${(h.recent || []).slice(0, 10).map((r) => `<div class="row"><span class="title">${esc(fmtDateTime(r.time))}</span><span class="value"><b style="color:var(--label)">${r.bpm}</b> tepů/min</span></div>`).join("")}
+    </div>
+    <p class="section-footer">Z telefonu naposledy přijato ${h.last_upload_at ? esc(fmtDateTime(h.last_upload_at)) : "–"}. Data se obnovují automaticky.</p>`;
+
+  const elDay = document.getElementById("hr-day");
+  if (elDay) {
+    const end = Date.now();
+    drawLineChart(elDay, { points: day, start: end - 24 * 3600e3, end, ariaLabel: "Tep za posledních 24 hodin" });
+  }
+  const elWeek = document.getElementById("hr-week");
+  if (elWeek && week.some((d) => byDate.get(d))) {
+    drawRangeChart(elWeek, {
+      ariaLabel: "Tep za posledních 7 dní",
+      items: week.map((d) => {
+        const x = byDate.get(d);
+        return {
+          label: wdShort(d), dim: false, n: x?.n || 0, min: x?.min, max: x?.max, avg: x?.avg,
+          tip: `<b>${esc(wdShort(d))} ${esc(dayMonth(d))}</b><br>` + (x
+            ? tipRow("", "Min", String(x.min)) + tipRow("", "Průměr", String(Math.round(x.avg))) + tipRow("", "Max", String(x.max)) + tipRow("", "Měření", String(x.n))
+            : `<span class="muted">Bez dat</span>`),
+        };
+      }),
+    });
+  }
+}
+
+// ---------- Nastavení ----------
+async function viewSettings() {
+  const d = state.data;
+  const st = await pushStatus();
+  const s = d.settings || {};
+  const standalone = isStandalone();
+  const needInstall = isIOS() && !standalone;
+
+  const sw = (key, title, note, checked) => `
+    <label class="row"><span class="title">${title}${note ? `<span class="note">${note}</span>` : ""}</span>
+      <span class="switch"><input type="checkbox" data-setting="${key}" ${checked ? "checked" : ""}><span></span></span></label>`;
+
+  let notifRows;
+  if (needInstall) {
+    notifRows = `<div class="row"><span class="title">Stav</span><span class="value">Jen po přidání na plochu</span></div>`;
+  } else if (st.code === "unsupported") {
+    notifRows = `<div class="row"><span class="title">Stav</span><span class="value">Nepodporováno</span></div>`;
+  } else {
+    notifRows = `
+      <div class="row"><span class="title">Stav</span><span class="value">${st.code === "on" ? `<span class="badge good">✓ ${st.text}</span>` : esc(st.text)}</span></div>
+      ${st.code !== "on" && st.code !== "denied" ? `<div class="row"><button class="link" id="enable-push">Povolit notifikace</button></div>` : ""}
+      ${st.code === "on" ? `<div class="row"><button class="link" id="test-push">Poslat testovací notifikaci</button></div>
+        <div class="row"><button class="link danger" id="disable-push">Vypnout na tomto zařízení</button></div>` : ""}`;
+  }
+
+  $main.innerHTML = `${largeTitle("Nastavení")}
+    ${errorNotice()}
+    <div class="section-header">Notifikace</div>
+    <div class="list">${notifRows}</div>
+    ${needInstall ? `<div class="card" style="margin-top:12px">${installSteps()}</div>` : ""}
+    ${st.code === "denied" ? `<p class="section-footer">Notifikace jsou zakázané. Povol je v Nastavení iPhonu → Oznámení → Spánek.</p>` : ""}
+    <p class="section-footer">Zařízení přihlášená k notifikacím: ${d.push?.subscriptions ?? 0}</p>
+
+    <div class="section-header">Data</div>
+    <div class="list">
+      <div class="row"><button class="link" data-action="refresh">Obnovit</button><span class="value">${d.loaded_at ? esc(fmtDateTime(d.loaded_at)) : ""}</span></div>
+      ${MODE === "full" ? `<div class="row"><button class="link" id="fetch-absence">Stáhnout absenci teď</button></div>` : ""}
+    </div>
+    ${MODE === "full" ? `<p class="section-footer">Stáhne absenci z Bakalářů a pošle notifikaci se souhrnem.</p>
+
+    <div class="section-header">Upozornění</div>
+    <div class="list">
+      ${sw("sleep_notify", "Spánek po nahrání", "Notifikace hned, jak dorazí nová noc", s.sleep_notify)}
+      ${sw("sleep_missing_alert", "Spánek nedorazil", "V 10:00, když chybí data o noci", s.sleep_missing_alert)}
+      ${sw("absence_weekdays_only", "Absence jen po–pá", "O víkendu se v 15:55 nic nestahuje", s.absence_weekdays_only)}
+      ${sw("absence_quiet_mode", "Shrnutí i bez novinek", "Když není škola nebo nic nového, pošle krátké shrnutí (jinak nic)", s.absence_quiet_mode === "summary")}
+    </div>` : `<p class="section-footer">Testovací režim: zobrazuje se jen tep. Data posílá aplikace Spánek sync z telefonu každých 30 minut.</p>`}
+
+    <div class="section-header">Přístup</div>
+    <div class="list">
+      <div class="row"><button class="link danger" id="logout">Odhlásit z tohoto zařízení</button></div>
+    </div>
+    <p class="section-footer">${DEMO ? "Ukázkový režim – data jsou smyšlená. " : ""}Režim: ${standalone ? "aplikace na ploše" : "prohlížeč"}.</p>`;
+
+  const on = (id, fn) => document.getElementById(id)?.addEventListener("click", fn);
+  // Notification.requestPermission musí být vyvoláno přímo kliknutím
+  on("enable-push", () => enableNotifications());
+  on("disable-push", () => disableNotifications());
+  on("logout", () => { if (confirm("Odhlásit a smazat token z tohoto zařízení?")) logout(); });
+  on("test-push", async (e) => {
+    e.target.disabled = true;
+    try {
+      const r = await api("admin", { method: "POST", body: { action: "test-push" } });
+      toast(r.sent ? `Odesláno na ${r.sent} ${r.sent === 1 ? "zařízení" : "zařízení"}.` : "Odeslání selhalo.");
+    } catch (err) { toast(err.message); }
+    e.target.disabled = false;
+  });
+  on("fetch-absence", async (e) => {
+    e.target.disabled = true; e.target.textContent = "Stahuji z Bakalářů…";
+    try {
+      const r = await api("fetch-absence", { method: "POST", body: { notify: true } });
+      toast(`Staženo. Celkem za pololetí ${fmtHours(r.summary?.totals?.hours)}.`);
+      await load({ quiet: true });
+    } catch (err) {
+      toast(`Chyba: ${err.message}`, 6000);
+      e.target.disabled = false; e.target.textContent = "Stáhnout absenci teď";
+    }
+  });
+  $main.querySelectorAll("[data-action=refresh]").forEach((b) => b.addEventListener("click", () => load()));
+  $main.querySelectorAll("[data-setting]").forEach((inp) => inp.addEventListener("change", async () => {
+    const key = inp.dataset.setting;
+    const value = key === "absence_quiet_mode" ? (inp.checked ? "summary" : "silent") : inp.checked;
+    try {
+      const r = await api("admin", { method: "POST", body: { action: "save-settings", settings: { [key]: value } } });
+      state.data.settings = r.settings;
+      localStorage.setItem(LS_CACHE, JSON.stringify(state.data));
+    } catch (err) {
+      inp.checked = !inp.checked;
+      toast(err.message);
+    }
+  }));
+}
+
+// ------------------------------------------------------------
+//  Ukázková data (?demo) – pro vyzkoušení vzhledu bez backendu
+// ------------------------------------------------------------
+function demoApi(path, { body }) {
+  const today = todayPrague();
+  if (path === "get-data") {
+    let seed = 7;
+    const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+    const sleep = [];
+    for (let i = 40; i >= 0; i--) {
+      const date = addDays(today, -i);
+      if (rnd() < 0.08) continue;
+      const startMin = 22 * 60 + Math.round(rnd() * 120) - 20; // 21:40–23:40
+      const len = 360 + Math.round(rnd() * 140);
+      const awake = 10 + Math.round(rnd() * 35);
+      const deep = Math.round(len * (0.12 + rnd() * 0.08));
+      const rem = Math.round(len * (0.18 + rnd() * 0.07));
+      const start = new Date(`${addDays(date, -1)}T00:00:00+01:00`);
+      start.setMinutes(startMin);
+      const end = new Date(start.getTime() + (len + awake) * 60000);
+      sleep.push({ date, start_at: start.toISOString(), end_at: end.toISOString(), total_min: len,
+        deep_min: deep, rem_min: rem, light_min: len - deep - rem, awake_min: awake });
+    }
+    const days = [
+      { date: addDays(today, -19), hours: 6, excused: 6, unexcused: 0, unsolved: 0, late: 0, soon: 0, school: 0 },
+      { date: addDays(today, -18), hours: 6, excused: 6, unexcused: 0, unsolved: 0, late: 0, soon: 0, school: 0 },
+      { date: addDays(today, -9), hours: 2, excused: 1, unexcused: 1, unsolved: 0, late: 1, soon: 0, school: 0 },
+      { date: addDays(today, -6), hours: 0, excused: 0, unexcused: 0, unsolved: 0, late: 0, soon: 0, school: 3 },
+      { date: addDays(today, -2), hours: 3, excused: 0, unexcused: 0, unsolved: 3, late: 0, soon: 1, school: 0 },
+      { date: today, hours: 2, excused: 2, unexcused: 0, unsolved: 0, late: 0, soon: 0, school: 0 },
+    ];
+    // tep: vzorky každé 2 min, v noci nižší, mezera 3 h (hodinky na nabíječce)
+    const nowMs = Date.now();
+    const hrRaw = [];
+    for (let t = nowMs - 7 * 86400e3; t <= nowMs; t += 2 * 60000) {
+      const hour = Number(timeFmt.format(new Date(t)).split(":")[0]);
+      if (nowMs - t > 9 * 3600e3 && nowMs - t < 12 * 3600e3) continue;
+      const base = hour < 6 ? 56 : hour < 8 ? 64 : hour < 22 ? 76 : 62;
+      hrRaw.push({ t, bpm: Math.round(base + (rnd() - 0.5) * 18 + (rnd() < 0.006 ? 40 : 0)) });
+    }
+    const bins = new Map();
+    for (const s of hrRaw.filter((s) => s.t >= nowMs - 86400e3)) {
+      const k = Math.floor(s.t / 300000) * 300000;
+      const b = bins.get(k) || { time: new Date(k).toISOString(), sum: 0, n: 0, min: 999, max: 0 };
+      b.sum += s.bpm; b.n++; b.min = Math.min(b.min, s.bpm); b.max = Math.max(b.max, s.bpm);
+      bins.set(k, b);
+    }
+    const dayMap = new Map();
+    for (const s of hrRaw) {
+      const d = isoFmt.format(new Date(s.t));
+      const b = dayMap.get(d) || { date: d, sum: 0, n: 0, min: 999, max: 0 };
+      b.sum += s.bpm; b.n++; b.min = Math.min(b.min, s.bpm); b.max = Math.max(b.max, s.bpm);
+      dayMap.set(d, b);
+    }
+    const heart = {
+      latest: { time: new Date(hrRaw[hrRaw.length - 1].t).toISOString(), bpm: hrRaw[hrRaw.length - 1].bpm },
+      last_upload_at: new Date(nowMs - 4 * 60000).toISOString(),
+      recent: hrRaw.slice(-20).reverse().map((s) => ({ time: new Date(s.t).toISOString(), bpm: s.bpm })),
+      day: [...bins.values()].map((b) => ({ time: b.time, avg: Math.round((b.sum / b.n) * 10) / 10, min: b.min, max: b.max, n: b.n })),
+      days: [...dayMap.values()].map((b) => ({ date: b.date, avg: Math.round((b.sum / b.n) * 10) / 10, min: b.min, max: b.max, n: b.n })),
+    };
+    return Promise.resolve({
+      now: { date: today },
+      heart,
+      sleep,
+      absence: {
+        fetched_at: new Date().toISOString(), date: today, school_day: true, day_type: "WorkDay", threshold: 0.25,
+        today: days[days.length - 1],
+        totals: { hours: 34, excused: 30, unexcused: 1, unsolved: 3, late: 2, soon: 1, school: 3, distance: 0, days: 9 },
+        subjects: [
+          { name: "Matematika", lessons: 52, absent: 14, percent: 0.269, late: 1, soon: 0, school: 0, over_threshold: true },
+          { name: "Fyzika", lessons: 30, absent: 5, percent: 0.167, late: 0, soon: 0, school: 0, over_threshold: false },
+          { name: "Český jazyk a literatura", lessons: 48, absent: 7, percent: 0.146, late: 1, soon: 0, school: 0, over_threshold: false },
+          { name: "Anglický jazyk", lessons: 40, absent: 4, percent: 0.1, late: 0, soon: 1, school: 0, over_threshold: false },
+          { name: "Dějepis", lessons: 22, absent: 1, percent: 0.045, late: 0, soon: 0, school: 0, over_threshold: false },
+        ],
+        days,
+      },
+      settings: JSON.parse(localStorage.getItem("demo_settings") || "null") ||
+        { absence_weekdays_only: true, absence_quiet_mode: "summary", sleep_missing_alert: true, sleep_notify: true },
+      push: { vapid_public_key: null, subscriptions: 0 },
+    });
+  }
+  if (path === "admin" && body?.action === "save-settings") {
+    const cur = state.data.settings;
+    const next = { ...cur, ...body.settings };
+    localStorage.setItem("demo_settings", JSON.stringify(next));
+    return Promise.resolve({ settings: next });
+  }
+  if (path === "admin") return Promise.resolve({ sent: 1, failed: 0, removed: 0 });
+  if (path === "fetch-absence") return Promise.resolve({ ok: true, summary: state.data.absence });
+  return Promise.resolve({ ok: true });
+}
+
+// ------------------------------------------------------------
+//  Start
+// ------------------------------------------------------------
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("sw.js").catch((e) => console.warn("SW registrace selhala", e));
+  navigator.serviceWorker.addEventListener("message", (e) => {
+    if (e.data?.type === "refresh") load({ quiet: true });
+    if (e.data?.type === "navigate" && e.data.url) location.hash = new URL(e.data.url, location.href).hash;
+  });
+}
+
+window.addEventListener("hashchange", () => { window.scrollTo(0, 0); render(); });
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") load({ quiet: true });
+});
+let resizeTimer;
+window.addEventListener("resize", () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => { if (["spanek", "absence", "tep"].includes(route())) render(); }, 150);
+});
+
+render();
+load({ quiet: true });
+
+// Na obrazovce Tep obnovuj data každou minutu, dokud je aplikace vidět
+setInterval(() => {
+  if (document.visibilityState === "visible" && state.token && route() === "tep") load({ quiet: true });
+}, 60_000);
