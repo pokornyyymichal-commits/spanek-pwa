@@ -1,6 +1,6 @@
 // Service worker: offline cache aplikace + push notifikace.
 // Při každé změně souborů PWA zvyš VERSION, aby se cache obnovila.
-const VERSION = "v4";
+const VERSION = "v5";
 const CACHE = `spanek-${VERSION}`;
 const SHELL = [
   "./",
@@ -15,7 +15,10 @@ const SHELL = [
 ];
 
 self.addEventListener("install", (event) => {
-  event.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
+  // cache: "reload" = obejít HTTP cache (GitHub Pages posílá max-age=600), ať se uloží opravdu nová verze
+  event.waitUntil(caches.open(CACHE)
+    .then((c) => c.addAll(SHELL.map((u) => new Request(u, { cache: "reload" }))))
+    .then(() => self.skipWaiting()));
 });
 
 self.addEventListener("activate", (event) => {
@@ -37,7 +40,7 @@ self.addEventListener("fetch", (event) => {
     const cache = await caches.open(CACHE);
     const key = req.mode === "navigate" ? "index.html" : req;
     const cached = await cache.match(key, { ignoreSearch: true });
-    const network = fetch(req).then((res) => {
+    const network = fetch(new Request(req.url, { cache: "no-cache", credentials: "same-origin" })).then((res) => {
       if (res.ok && res.type === "basic") cache.put(key, res.clone());
       return res;
     }).catch(() => null);

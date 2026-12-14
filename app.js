@@ -1258,7 +1258,21 @@ function demoApi(path, { body }) {
 //  Start
 // ------------------------------------------------------------
 if ("serviceWorker" in navigator) {
-  navigator.serviceWorker.register("sw.js").catch((e) => console.warn("SW registrace selhala", e));
+  // Nová verze service workeru převzala stránku → jednou obnov, ať běží nový kód
+  if (navigator.serviceWorker.controller) {
+    let reloaded = false;
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (reloaded) return;
+      reloaded = true;
+      location.reload();
+    });
+  }
+  navigator.serviceWorker.register("sw.js", { updateViaCache: "none" })
+    .then((reg) => {
+      // při návratu do aplikace zkontroluj aktualizaci
+      document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") reg.update().catch(() => {}); });
+    })
+    .catch((e) => console.warn("SW registrace selhala", e));
   navigator.serviceWorker.addEventListener("message", (e) => {
     if (e.data?.type === "refresh") load({ quiet: true });
     if (e.data?.type === "navigate" && e.data.url) location.hash = new URL(e.data.url, location.href).hash;
