@@ -772,7 +772,7 @@ function viewAbsence() {
         <span class="note">${fmtNum(s.absent)} z ${s.lessons} h${s.late ? ` · pozdě ${s.late}×` : ""}</span>
         <div class="pbar" aria-hidden="true"><i class="${s.over_threshold ? "over" : ""}" style="width:${Math.min(100, s.percent * 100)}%"></i><b style="left:${Math.min(100, a.threshold * 100)}%"></b></div>
         </span><span class="value">${fmtPct(s.percent)}</span></div>`).join("")}</div>
-      <p class="section-footer">Svislá čárka = limit školy ${fmtPct(a.threshold)}.</p>`
+      <p class="section-footer">Svislá čárka = limit ${fmtPct(a.threshold)}.</p>`
       : `<div class="card muted" style="font-size:15px">Škola nezveřejňuje procenta absence po předmětech.</div>`}
     <p class="section-footer">Staženo ${esc(fmtDateTime(a.fetched_at))}</p>`;
 }
