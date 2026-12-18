@@ -750,11 +750,6 @@ function viewAbsence() {
     return;
   }
   const T = a.totals;
-  const today = todayPrague();
-  const byDate = new Map((a.days || []).map((d) => [d.date, d]));
-  const days14 = Array.from({ length: 14 }, (_, i) => addDays(today, i - 13));
-  const recent = days14.map((d) => byDate.get(d)).filter((d) => d && (d.hours || d.late || d.soon || d.school));
-  const max14 = Math.max(0, ...days14.map((d) => byDate.get(d)?.hours || 0));
   const subjects = a.subjects || [];
 
   $main.innerHTML = `${largeTitle("Absence")}
@@ -771,16 +766,6 @@ function viewAbsence() {
       <div class="stat"><div class="k">Školní akce</div><div class="v">${fmtNum(T.school)}<small> h</small></div></div>
     </div>
 
-    <div class="section-header">Posledních 14 dní</div>
-    <div class="card">
-      <div id="abs-chart"></div>
-      ${recent.length ? "" : `<div class="muted" style="font-size:15px;margin-top:6px">Za posledních 14 dní žádná absence 🎉</div>`}
-    </div>
-    ${recent.length ? `<div class="list">${[...recent].reverse().map((d) => `
-      <div class="row"><span class="title">${esc(wdShort(d.date))} ${esc(dayMonth(d.date))}
-        <span class="note">${[d.excused ? `omluveno ${d.excused}` : "", d.unexcused ? `neomluveno ${d.unexcused}` : "", d.unsolved ? `neřešeno ${d.unsolved}` : "", d.late ? `pozdě ${d.late}×` : "", d.soon ? `dříve ${d.soon}×` : "", d.school ? `školní akce ${d.school}` : ""].filter(Boolean).join(" · ")}</span></span>
-        <span class="value">${fmtHours(d.hours)}</span></div>`).join("")}</div>` : ""}
-
     <div class="section-header">Po předmětech</div>
     ${subjects.length ? `<div class="list">${subjects.map((s) => `
       <div class="row"><span class="title">${esc(s.name)} ${s.over_threshold ? `<span class="badge critical">⚠︎ nad limitem</span>` : ""}
@@ -790,27 +775,6 @@ function viewAbsence() {
       <p class="section-footer">Svislá čárka = limit školy ${fmtPct(a.threshold)}.</p>`
       : `<div class="card muted" style="font-size:15px">Škola nezveřejňuje procenta absence po předmětech.</div>`}
     <p class="section-footer">Staženo ${esc(fmtDateTime(a.fetched_at))}</p>`;
-
-  drawBarChart(document.getElementById("abs-chart"), {
-    ariaLabel: "Zameškané hodiny za posledních 14 dní",
-    height: 150,
-    yStep: max14 <= 4 ? 1 : 2,
-    yFmt: (v) => `${v} h`,
-    labelEvery: 1,
-    items: days14.map((date) => {
-      const d = byDate.get(date);
-      return {
-        label: String(dateObj(date).getUTCDate()),
-        dim: isWeekend(date),
-        total: d?.hours || 0,
-        segments: [{ fill: "var(--series)", value: d?.hours || 0 }],
-        tip: `<b>${esc(wdShort(date))} ${esc(dayMonth(date))}</b><br>` + (d
-          ? tipRow("", "Zameškáno", fmtHours(d.hours)) + tipRow("", "Neomluveno", String(d.unexcused)) +
-            (d.late ? tipRow("", "Pozdě", `${d.late}×`) : "")
-          : `<span class="muted">Bez absence${isWeekend(date) ? " (víkend)" : ""}</span>`),
-      };
-    }),
-  });
 }
 
 // ---------- d) Tep ----------
