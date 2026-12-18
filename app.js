@@ -409,7 +409,7 @@ const ALL_ROUTES = {
   nastaveni: { title: "Nastavení", render: viewSettings },
 };
 const MODE_ROUTES = {
-  tep: ["tep", "spanek", "nastaveni"],
+  tep: ["tep", "spanek", "absence", "nastaveni"],
   full: ["dnes", "spanek", "absence", "tep", "nastaveni"],
 };
 const ROUTES = Object.fromEntries((MODE_ROUTES[MODE] || MODE_ROUTES.full).map((k) => [k, ALL_ROUTES[k]]));
@@ -1046,7 +1046,7 @@ async function viewSettings() {
     <div class="section-header">Data</div>
     <div class="list">
       <div class="row"><button class="link" data-action="refresh">Obnovit</button><span class="value">${d.loaded_at ? esc(fmtDateTime(d.loaded_at)) : ""}</span></div>
-      ${MODE === "full" ? `<div class="row"><button class="link" id="fetch-absence">Stáhnout absenci teď</button></div>` : ""}
+      <div class="row"><button class="link" id="fetch-absence">Stáhnout absenci teď</button></div>
     </div>
     ${MODE === "full" ? `<p class="section-footer">Stáhne absenci z Bakalářů a pošle notifikaci se souhrnem.</p>
 
@@ -1056,7 +1056,7 @@ async function viewSettings() {
       ${sw("sleep_missing_alert", "Spánek nedorazil", "V 10:00, když chybí data o noci", s.sleep_missing_alert)}
       ${sw("absence_weekdays_only", "Absence jen po–pá", "O víkendu se v 15:55 nic nestahuje", s.absence_weekdays_only)}
       ${sw("absence_quiet_mode", "Shrnutí i bez novinek", "Když není škola nebo nic nového, pošle krátké shrnutí (jinak nic)", s.absence_quiet_mode === "summary")}
-    </div>` : `<p class="section-footer">Tep posílají hodinky každou minutu, spánek aplikace Spánek sync z telefonu ráno (5–11 h).</p>`}
+    </div>` : `<p class="section-footer">Tep posílají hodinky každou minutu, spánek aplikace Spánek sync z telefonu ráno (5–11 h), absence se stahuje z Bakalářů v 15:55 (po–pá) nebo tlačítkem výše.</p>`}
 
     <div class="section-header">Přístup</div>
     <div class="list">
@@ -1080,7 +1080,7 @@ async function viewSettings() {
   on("fetch-absence", async (e) => {
     e.target.disabled = true; e.target.textContent = "Stahuji z Bakalářů…";
     try {
-      const r = await api("fetch-absence", { method: "POST", body: { notify: true } });
+      const r = await api("fetch-absence", { method: "POST", body: { notify: MODE === "full" } });
       toast(`Staženo. Celkem za pololetí ${fmtHours(r.summary?.totals?.hours)}.`);
       await load({ quiet: true });
     } catch (err) {
