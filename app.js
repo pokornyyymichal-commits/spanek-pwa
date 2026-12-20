@@ -11,6 +11,7 @@ const LS_DEVICE_KEY = "device_key"; // tajný klíč zařízení (generuje se v 
 const LS_PENDING = "device_pending";
 const LS_CACHE = "data_cache";
 const LS_RANGE = "sleep_range";
+const nightCache = new Map(); // datum → podrobnosti noci (get-data?night=…)
 const TZ = "Europe/Prague";
 
 const state = {
@@ -136,6 +137,7 @@ async function load({ quiet = false } = {}) {
   if (!quiet) setRefreshing(true);
   try {
     state.data = await api("get-data");
+    nightCache.clear();
     state.data.loaded_at = new Date().toISOString();
     state.error = null;
     localStorage.setItem(LS_CACHE, JSON.stringify(state.data));
@@ -657,6 +659,185 @@ function heroDur(min) {
 }
 
 // ---------- b) Spánek ----------
+const stageOf = Object.fromEntries(STAGES.map((x) => [x.cls, x]));
+const sleepEfficiency = (n) => Math.min(1, n.total_min / ((new Date(n.end_at) - new Date(n.start_at)) / 60000));
+
+/** Ukazatele, které jdou spočítat jen z průběhu fází. */
+function stageFacts(stages) {
+  // sousední úseky stejné fáze = jeden úsek
+  const runs = [];
+  for (const [a, b, st] of stages) {
+    const last = runs[runs.length - 1];
+    if (last && last.st === st && a - last.b < 60) last.b = b; else runs.push({ a, b, st });
+  }
+  const first = runs.findIndex((x) => x.st !== "awake");
+  const lastSleep = runs.length - 1 - [...runs].reverse().findIndex((x) => x.st !== "awake");
+  const wakes = runs.filter((x, i) => x.st === "awake" && i > first && i < lastSleep).length;
+  // cyklus končí REM spánkem; REM úseky do 20 minut od sebe patří k jednomu
+  let cycles = 0, remEnd = -Infinity;
+  for (const x of runs) if (x.st === "rem") { if (x.a - remEnd > 1200) cycles++; remEnd = x.b; }
+  return { latency: first > 0 ? runs[first].a / 60 : 0, wakes, cycles };
+}
+
+/** Popisky osy: začátek, konec a celé hodiny mezi nimi. */
+function nightTicks(start, end) {
+  const H = 3600e3, every = end - start > 6 * H ? 2 * H : H;
+  const out = [{ t: start, anchor: "start" }];
+  for (let t = Math.ceil(start / H) * H; t < end; t += every) {
+    if (t - start > 0.12 * (end - start) && end - t > 0.12 * (end - start)) out.push({ t, anchor: "middle" });
+  }
+  out.push({ t: end, anchor: "end" });
+  return out.map((k) => ({ ...k, label: fmtTime(new Date(k.t).toISOString()) }));
+}
+
+/** Průběh fází: čtyři řádky, bdění nahoře a hluboký spánek dole (jako v Samsung Health). */
+function drawHypnogram(el, { stages, start, end }) {
+  const W = Math.max(260, Math.floor(el.clientWidth));
+  const rows = ["awake", "rem", "light", "deep"];
+  const padL = 58, padR = 4, rowH = 30, padB = 22, height = rows.length * rowH + padB;
+  const iw = W - padL - padR;
+  const x = (sec) => padL + Math.min(1, (sec * 1000) / (end - start)) * iw;
+  const at = (sec) => fmtTime(new Date(start + sec * 1000).toISOString());
+
+  let s = `<svg class="chart" viewBox="0 0 ${W} ${height}" width="${W}" height="${height}" role="img" aria-label="Průběh fází spánku během noci">`;
+  rows.forEach((k, i) => {
+    s += `<line class="grid" x1="${padL}" x2="${W - padR}" y1="${(i + 1) * rowH}" y2="${(i + 1) * rowH}"/>`;
+    s += `<text x="0" y="${i * rowH + rowH / 2 + 4}">${stageOf[k].name}</text>`;
+  });
+  stages.forEach(([a, b, st], i) => {
+    const row = rows.indexOf(st);
+    if (i > 0 && stages[i - 1][2] !== st) {
+      const prev = rows.indexOf(stages[i - 1][2]);
+      s += `<line class="grid" x1="${x(a)}" x2="${x(a)}" y1="${(Math.min(prev, row) + 0.5) * rowH}" y2="${(Math.max(prev, row) + 0.5) * rowH}"/>`;
+    }
+    s += `<rect x="${x(a)}" y="${row * rowH + 6}" width="${Math.max(2, x(b) - x(a))}" height="${rowH - 12}" rx="2" style="fill:var(--st-${st})"/>`;
+  });
+  s += nightTicks(start, end).map((k) => `<text x="${padL + ((k.t - start) / (end - start)) * iw}" y="${height - 6}" text-anchor="${k.anchor}">${k.label}</text>`).join("");
+  s += `<rect class="hit" x="${padL}" y="0" width="${iw}" height="${height}"/></svg>`;
+  el.innerHTML = s;
+
+  const svg = el.querySelector("svg");
+  const show = (ev) => {
+    const r = svg.getBoundingClientRect();
+    const sec = ((ev.clientX - r.left - padL) / iw) * ((end - start) / 1000);
+    const hit = stages.find(([a, b]) => sec >= a && sec < b);
+    if (!hit) { $tooltip.hidden = true; return; }
+    placeTip(`<b>${stageOf[hit[2]].name} · ${fmtDur(Math.max(1, Math.round((hit[1] - hit[0]) / 60)))}</b><br><span class="muted">${at(hit[0])} → ${at(hit[1])}</span>`, ev.clientX, svg);
+  };
+  const hide = () => { $tooltip.hidden = true; };
+  svg.addEventListener("pointermove", show);
+  svg.addEventListener("pointerdown", show);
+  svg.addEventListener("pointerleave", (e) => { if (e.pointerType === "mouse") hide(); });
+  charts.set(el, hide);
+}
+
+/** Řady měřené během noci; zobrazí se jen ty, které telefon poslal. */
+const NIGHT_SERIES = [
+  { key: "spo2", title: "Kyslík v krvi", unit: "%", step: 5, pad: 1, max: 100 },
+  { key: "resp", title: "Dechová frekvence", unit: "dechů/min", step: 2, pad: 1 },
+  { key: "hrv", title: "Variabilita tepu (HRV)", unit: "ms", step: 20, pad: 5 },
+  { key: "skin_temp", title: "Teplota kůže", unit: "°C", step: 1, pad: 0.3 },
+];
+
+function seriesScale(values, { step, pad, max = Infinity }) {
+  const lo = Math.floor((Math.min(...values) - pad) / step) * step;
+  let hi = Math.min(max, Math.ceil((Math.max(...values) + pad) / step) * step);
+  if (hi <= lo) hi = lo + step;
+  return { lo, hi, step: hi - lo > step * 6 ? step * 2 : step };
+}
+
+/** Karta vybrané noci. Souhrn je hned, podrobnosti se dočtou ze serveru. */
+async function renderNight() {
+  const el = document.getElementById("night");
+  const nights = state.data.sleep || [];
+  if (!el || !nights.length) return;
+  let i = nights.findIndex((n) => n.date === state.night);
+  if (i < 0) i = nights.length - 1;
+  const n = nights[i];
+
+  const tile = (k, v, unit = "", note = "") =>
+    `<div class="stat"><div class="k">${k}</div><div class="v">${v}${unit ? `<small> ${unit}</small>` : ""}</div>${note ? `<div class="k">${note}</div>` : ""}</div>`;
+  const tiles = (f) => [
+    tile("Efektivita", fmtPct(sleepEfficiency(n)), "", "spánek z doby v posteli"),
+    f ? tile("Usnutí za", fmtNum(Math.round(f.latency)), "min") : "",
+    f ? tile("Probuzení", f.wakes, "×") : "",
+    f ? tile("Cykly spánku", f.cycles, "", "odhad podle REM") : "",
+    n.hr_avg != null ? tile("Tep", Math.round(n.hr_avg), "tepů/min", `${n.hr_min}–${n.hr_max}`) : "",
+    n.spo2_avg != null ? tile("Kyslík v krvi", fmtNum(n.spo2_avg), "%", `nejméně ${fmtNum(n.spo2_min)} %`) : "",
+    n.resp_avg != null ? tile("Dech", fmtNum(n.resp_avg), "dechů/min") : "",
+    n.hrv_avg != null ? tile("HRV", Math.round(n.hrv_avg), "ms") : "",
+    n.skin_temp_avg != null ? tile("Teplota kůže", fmtNum(n.skin_temp_avg), "°C") : "",
+  ].join("");
+
+  el.innerHTML = `
+    <div class="card">
+      <div class="night-nav">
+        <button type="button" data-step="-1" aria-label="Předchozí noc" ${i === 0 ? "disabled" : ""}>‹</button>
+        <h2>${esc(wdShort(n.date))} ${esc(dayMonth(n.date))}</h2>
+        <button type="button" data-step="1" aria-label="Další noc" ${i === nights.length - 1 ? "disabled" : ""}>›</button>
+      </div>
+      <div class="night-head">
+        <div><div class="hero">${heroDur(n.total_min)}</div><div class="sub">${fmtTime(n.start_at)} → ${fmtTime(n.end_at)}</div></div>
+        ${n.score != null ? `<div class="score"><div class="hero">${n.score}</div><div class="sub">skóre ze 100</div></div>` : ""}
+      </div>
+      <div id="hypno" style="margin-top:14px"></div>
+      ${hasStages(n) ? stageBar(n) : ""}
+    </div>
+    <div class="stats" id="night-tiles">${tiles(null)}</div>
+    <div id="night-charts"><div class="loading">Načítám podrobnosti…</div></div>`;
+
+  el.querySelectorAll("[data-step]").forEach((b) => b.addEventListener("click", () => {
+    state.night = nights[i + Number(b.dataset.step)].date;
+    renderNight();
+  }));
+
+  let d = nightCache.get(n.date);
+  if (!d) {
+    try {
+      d = await api(`get-data?night=${n.date}`);
+      nightCache.set(n.date, d);
+    } catch (e) {
+      const box = el.querySelector("#night-charts");
+      if (box && el.isConnected && (state.night || nights[nights.length - 1].date) === n.date) {
+        box.innerHTML = `<div class="empty">Podrobnosti se nepodařilo načíst. ${esc(e.message)}</div>`;
+      }
+      return;
+    }
+    // mezitím mohl uživatel přepnout noc nebo záložku
+    if (!el.isConnected || (state.night || nights[nights.length - 1].date) !== n.date) return;
+  }
+
+  const start = new Date(d.start_at).getTime(), end = new Date(d.end_at).getTime();
+  const det = d.details || {};
+  const stages = det.stages || [];
+  if (stages.length) {
+    drawHypnogram(el.querySelector("#hypno"), { stages, start, end });
+    el.querySelector("#night-tiles").innerHTML = tiles(stageFacts(stages));
+  }
+
+  const heart = (d.heart || []).map((p) => ({ t: Math.max(start, new Date(p.time).getTime()), avg: p.avg, min: p.min, max: p.max }));
+  const series = NIGHT_SERIES.filter((x) => (det[x.key] || []).length >= 3);
+  const missing = NIGHT_SERIES.filter((x) => !(det[x.key] || []).length).map((x) => x.title.toLowerCase());
+  el.querySelector("#night-charts").innerHTML = [
+    heart.length > 1 ? `<div class="card"><h2>Tep během noci</h2><div id="nc-heart"></div></div>` : "",
+    ...series.map((x) => `<div class="card"><h2>${x.title} <span class="muted">(${x.unit})</span></h2><div id="nc-${x.key}"></div></div>`),
+    missing.length || !stages.length ? `<p class="section-footer" style="margin-bottom:12px">Pro tuhle noc chybí: ${esc([...(stages.length ? [] : ["průběh fází"]), ...missing].join(", "))}.</p>` : "",
+  ].join("");
+
+  const ticks = nightTicks(start, end);
+  if (heart.length > 1) {
+    drawLineChart(el.querySelector("#nc-heart"), { points: heart, start, end, ticks, height: 170, ariaLabel: "Tep během noci" });
+  }
+  for (const x of series) {
+    const points = det[x.key].map(([sec, v]) => ({ t: start + sec * 1000, avg: v, min: v, max: v }));
+    drawLineChart(el.querySelector(`#nc-${x.key}`), {
+      points, start, end, ticks, height: 150, ariaLabel: `${x.title} během noci`,
+      scale: seriesScale(points.map((p) => p.avg), x),
+      tip: (p) => `<b>${fmtTime(new Date(p.t).toISOString())} · ${fmtNum(p.avg)} ${x.unit}</b>`,
+    });
+  }
+}
+
 function viewSleep() {
   const nights = state.data.sleep || [];
   const today = todayPrague();
@@ -671,11 +852,20 @@ function viewSleep() {
   const worst = inRange.reduce((b, n) => (!b || n.total_min < b.total_min ? n : b), null);
   const withSt = inRange.filter(hasStages);
 
+  // průměr jen z nocí, které údaj mají
+  const avgTile = (name, key, unit, fmt = fmtNum) => {
+    const v = inRange.map((n) => n[key]).filter((x) => x != null);
+    if (!v.length) return "";
+    return `<div class="stat"><div class="k">${name} Ø</div><div class="v">${fmt(v.reduce((a, x) => a + x, 0) / v.length)}${unit ? `<small> ${unit}</small>` : ""}</div></div>`;
+  };
+
   const seg = (v) => `<button data-range="${v}" aria-pressed="${range === v}">${v} dní</button>`;
   const nightLabel = (n) => `${wdShort(n.date)} ${dayMonth(n.date)}`;
 
   $main.innerHTML = `${largeTitle("Spánek")}
     ${errorNotice()}
+    <div id="night"></div>
+    <div class="section-header">Přehled</div>
     <div class="segmented" role="group" aria-label="Období">${seg(7)}${seg(30)}</div>
     ${inRange.length ? `
     <div class="card">
@@ -692,6 +882,13 @@ function viewSleep() {
     <div class="stats">
       <div class="stat"><div class="k">Usínání Ø</div><div class="v">${avgClock(inRange.map((n) => n.start_at))}</div></div>
       <div class="stat"><div class="k">Probouzení Ø</div><div class="v">${avgClock(inRange.map((n) => n.end_at), 0)}</div></div>
+      <div class="stat"><div class="k">Efektivita Ø</div><div class="v">${fmtPct(inRange.reduce((a, n) => a + sleepEfficiency(n), 0) / inRange.length)}</div></div>
+      ${avgTile("Skóre", "score", "")}
+      ${avgTile("Tep ve spánku", "hr_avg", "tepů/min", Math.round)}
+      ${avgTile("Kyslík", "spo2_avg", "%")}
+      ${avgTile("Dech", "resp_avg", "dechů/min")}
+      ${avgTile("HRV", "hrv_avg", "ms", Math.round)}
+      ${avgTile("Teplota kůže", "skin_temp_avg", "°C")}
       <div class="stat"><div class="k">Hluboký Ø</div><div class="v">${withSt.length ? fmtShort(withSt.reduce((a, n) => a + n.deep_min, 0) / withSt.length) : "–"}</div></div>
       <div class="stat"><div class="k">REM Ø</div><div class="v">${withSt.length ? fmtShort(withSt.reduce((a, n) => a + n.rem_min, 0) / withSt.length) : "–"}</div></div>
     </div>
@@ -702,8 +899,8 @@ function viewSleep() {
     <div class="section-header">Noci</div>
     <div class="list">
       ${[...inRange].reverse().slice(0, range === 7 ? 7 : 30).map((n) => `
-        <div class="row"><span class="title">${esc(nightLabel(n))}<span class="note">${fmtTime(n.start_at)} → ${fmtTime(n.end_at)}${hasStages(n) ? ` · hluboký ${fmtShort(n.deep_min)} · REM ${fmtShort(n.rem_min)}` : ""}</span></span>
-        <span class="value">${fmtShort(n.total_min)}</span></div>`).join("")}
+        <button type="button" class="row" data-night="${n.date}"><span class="title">${esc(nightLabel(n))}<span class="note">${fmtTime(n.start_at)} → ${fmtTime(n.end_at)}${hasStages(n) ? ` · hluboký ${fmtShort(n.deep_min)} · REM ${fmtShort(n.rem_min)}` : ""}</span></span>
+        <span class="value">${fmtShort(n.total_min)}${n.score != null ? ` · ${n.score}` : ""} ›</span></button>`).join("")}
     </div>` : `<div class="empty">Za posledních ${range} dní nejsou žádná data o spánku.</div>`}`;
 
   $main.querySelectorAll("[data-range]").forEach((b) => b.addEventListener("click", () => {
@@ -711,6 +908,13 @@ function viewSleep() {
     localStorage.setItem(LS_RANGE, String(state.range));
     render();
   }));
+
+  $main.querySelectorAll("[data-night]").forEach((b) => b.addEventListener("click", () => {
+    state.night = b.dataset.night;
+    renderNight();
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }));
+  renderNight();
 
   const el = document.getElementById("sleep-chart");
   if (el) {
@@ -799,13 +1003,13 @@ function placeTip(html, clientX, svg) {
 const GAP_MS = 30 * 60000;
 
 /** Čárový graf: průměr (čára) + rozsah min–max (světlé pásmo), přerušení při mezeře > 30 min. */
-function drawLineChart(el, { points, start, end, height = 200, ariaLabel }) {
+function drawLineChart(el, { points, start, end, height = 200, ariaLabel, scale, ticks, tip }) {
   const W = Math.max(260, Math.floor(el.clientWidth));
   const padL = 32, padR = 6, padT = 12, padB = 22;
   const iw = W - padL - padR, ih = height - padT - padB;
-  const lo = Math.max(30, Math.floor((Math.min(...points.map((p) => p.min)) - 5) / 10) * 10);
-  const hi = Math.ceil((Math.max(...points.map((p) => p.max)) + 5) / 10) * 10;
-  const step = hi - lo > 80 ? 40 : 20;
+  const lo = scale ? scale.lo : Math.max(30, Math.floor((Math.min(...points.map((p) => p.min)) - 5) / 10) * 10);
+  const hi = scale ? scale.hi : Math.ceil((Math.max(...points.map((p) => p.max)) + 5) / 10) * 10;
+  const step = scale ? scale.step : hi - lo > 80 ? 40 : 20;
   const x = (t) => padL + ((t - start) / (end - start)) * iw;
   const y = (v) => padT + ih - ((v - lo) / (hi - lo)) * ih;
 
@@ -817,11 +1021,12 @@ function drawLineChart(el, { points, start, end, height = 200, ariaLabel }) {
   });
 
   let s = `<svg class="chart" viewBox="0 0 ${W} ${height}" width="${W}" height="${height}" role="img" aria-label="${esc(ariaLabel)}">`;
-  for (let v = Math.ceil(lo / step) * step; v <= hi; v += step) {
+  for (let v = Math.ceil(lo / step) * step; v <= hi + 1e-9; v += step) {
     s += `<line class="grid" x1="${padL}" x2="${W - padR}" y1="${y(v)}" y2="${y(v)}"/>`;
-    s += `<text x="${padL - 6}" y="${y(v) + 4}" text-anchor="end">${v}</text>`;
+    s += `<text x="${padL - 6}" y="${y(v) + 4}" text-anchor="end">${fmtNum(v)}</text>`;
   }
-  for (let h = 0; h <= 24; h += 6) {
+  if (ticks) s += ticks.map((k) => `<text x="${x(k.t)}" y="${height - 6}" text-anchor="${k.anchor}">${k.label}</text>`).join("");
+  else for (let h = 0; h <= 24; h += 6) {
     const t = start + h * 3600e3;
     const anchor = h === 0 ? "start" : h === 24 ? "end" : "middle";
     s += `<text x="${x(t)}" y="${height - 6}" text-anchor="${anchor}">${h === 24 ? "teď" : fmtTime(new Date(t).toISOString())}</text>`;
@@ -854,7 +1059,7 @@ function drawLineChart(el, { points, start, end, height = 200, ariaLabel }) {
     cross.setAttribute("x1", px); cross.setAttribute("x2", px); cross.setAttribute("visibility", "visible");
     dot.setAttribute("cx", px); dot.setAttribute("cy", y(best.avg)); dot.setAttribute("visibility", "visible");
     const iso = new Date(best.t).toISOString();
-    placeTip(`<b>${fmtTime(iso)} · ${Math.round(best.avg)} tepů/min</b>` +
+    placeTip(tip ? tip(best) : `<b>${fmtTime(iso)} · ${Math.round(best.avg)} tepů/min</b>` +
       (best.max > best.min ? `<br><span class="muted">rozsah ${best.min}–${best.max}</span>` : ""), r.left + px, svg);
   };
   const hide = () => { cross.setAttribute("visibility", "hidden"); dot.setAttribute("visibility", "hidden"); $tooltip.hidden = true; };

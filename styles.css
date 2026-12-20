@@ -312,3 +312,14 @@ details.table-view summary { color: var(--tint); cursor: pointer; list-style: no
 details.table-view table { width: 100%; border-collapse: collapse; margin-top: 8px; font-variant-numeric: tabular-nums; }
 details.table-view th, details.table-view td { text-align: right; padding: 4px 2px; border-bottom: 0.5px solid var(--separator); }
 details.table-view th:first-child, details.table-view td:first-child { text-align: left; }
+
+/* ---------- Detail noci ---------- */
+.night-nav { display: flex; align-items: center; justify-content: space-between; margin: -8px -8px 4px; }
+.night-nav h2 { margin: 0; }
+.night-nav button {
+  width: 44px; height: 44px; border: 0; background: none; color: var(--tint); font-size: 28px; line-height: 1; cursor: pointer;
+}
+.night-nav button:disabled { color: var(--label-3); cursor: default; }
+.night-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 12px; }
+.night-head .score { text-align: right; }
+button.row { width: 100%; border: 0; background: none; text-align: left; cursor: pointer; }
