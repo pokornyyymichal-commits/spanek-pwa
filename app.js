@@ -672,11 +672,13 @@ function stageFacts(stages) {
   }
   const first = runs.findIndex((x) => x.st !== "awake");
   const lastSleep = runs.length - 1 - [...runs].reverse().findIndex((x) => x.st !== "awake");
-  const wakes = runs.filter((x, i) => x.st === "awake" && i > first && i < lastSleep).length;
+  // hodinky hlásí i půlminutová probuzení, ta by počet jen zkreslila
+  const wakes = runs.filter((x, i) => x.st === "awake" && x.b - x.a >= 60 && i > first && i < lastSleep).length;
   // cyklus končí REM spánkem; REM úseky do 20 minut od sebe patří k jednomu
   let cycles = 0, remEnd = -Infinity;
   for (const x of runs) if (x.st === "rem") { if (x.a - remEnd > 1200) cycles++; remEnd = x.b; }
-  return { latency: first > 0 ? runs[first].a / 60 : 0, wakes, cycles };
+  return { latency: first > 0 ? runs[first].a / 60 : null, // noc začínající rovnou spánkem = usínání neznáme
+    wakes, cycles };
 }
 
 /** Popisky osy: začátek, konec a celé hodiny mezi nimi. */
@@ -757,8 +759,8 @@ async function renderNight() {
     `<div class="stat"><div class="k">${k}</div><div class="v">${v}${unit ? `<small> ${unit}</small>` : ""}</div>${note ? `<div class="k">${note}</div>` : ""}</div>`;
   const tiles = (f) => [
     tile("Efektivita", fmtPct(sleepEfficiency(n)), "", "spánek z doby v posteli"),
-    f ? tile("Usnutí za", fmtNum(Math.round(f.latency)), "min") : "",
-    f ? tile("Probuzení", f.wakes, "×") : "",
+    f && f.latency != null ? tile("Usnutí za", fmtNum(Math.round(f.latency)), "min") : "",
+    f ? tile("Probuzení", f.wakes, "×", "minuta a déle") : "",
     f ? tile("Cykly spánku", f.cycles, "", "odhad podle REM") : "",
     n.hr_avg != null ? tile("Tep", Math.round(n.hr_avg), "tepů/min", `${n.hr_min}–${n.hr_max}`) : "",
     n.spo2_avg != null ? tile("Kyslík v krvi", fmtNum(n.spo2_avg), "%", `nejméně ${fmtNum(n.spo2_min)} %`) : "",
