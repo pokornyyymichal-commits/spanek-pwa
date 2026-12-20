@@ -734,8 +734,6 @@ function drawHypnogram(el, { stages, start, end }) {
 /** Řady měřené během noci; zobrazí se jen ty, které telefon poslal. */
 const NIGHT_SERIES = [
   { key: "spo2", title: "Kyslík v krvi", unit: "%", step: 5, pad: 1, max: 100 },
-  { key: "resp", title: "Dechová frekvence", unit: "dechů/min", step: 2, pad: 1 },
-  { key: "hrv", title: "Variabilita tepu (HRV)", unit: "ms", step: 20, pad: 5 },
   { key: "skin_temp", title: "Teplota kůže", unit: "°C", step: 1, pad: 0.3 },
 ];
 
@@ -764,8 +762,6 @@ async function renderNight() {
     f ? tile("Cykly spánku", f.cycles, "", "odhad podle REM") : "",
     n.hr_avg != null ? tile("Tep", Math.round(n.hr_avg), "tepů/min", `${n.hr_min}–${n.hr_max}`) : "",
     n.spo2_avg != null ? tile("Kyslík v krvi", fmtNum(n.spo2_avg), "%", `nejméně ${fmtNum(n.spo2_min)} %`) : "",
-    n.resp_avg != null ? tile("Dech", fmtNum(n.resp_avg), "dechů/min") : "",
-    n.hrv_avg != null ? tile("HRV", Math.round(n.hrv_avg), "ms") : "",
     n.skin_temp_avg != null ? tile("Teplota kůže", fmtNum(n.skin_temp_avg), "°C") : "",
   ].join("");
 
@@ -886,8 +882,6 @@ function viewSleep() {
       ${avgTile("Skóre", "score", "")}
       ${avgTile("Tep ve spánku", "hr_avg", "tepů/min", Math.round)}
       ${avgTile("Kyslík", "spo2_avg", "%")}
-      ${avgTile("Dech", "resp_avg", "dechů/min")}
-      ${avgTile("HRV", "hrv_avg", "ms", Math.round)}
       ${avgTile("Teplota kůže", "skin_temp_avg", "°C")}
       <div class="stat"><div class="k">Hluboký Ø</div><div class="v">${withSt.length ? fmtShort(withSt.reduce((a, n) => a + n.deep_min, 0) / withSt.length) : "–"}</div></div>
       <div class="stat"><div class="k">REM Ø</div><div class="v">${withSt.length ? fmtShort(withSt.reduce((a, n) => a + n.rem_min, 0) / withSt.length) : "–"}</div></div>
